@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const IGNORE_DIRS = new Set([
   ".git", "node_modules", "dist", "build", "out", ".next", "target", "vendor", ".venv", "venv",
@@ -8,6 +8,9 @@ const IGNORE_DIRS = new Set([
 ]);
 const BINARY_EXT = /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|tgz|woff2?|ttf|eot|mp[34]|mov|wasm|so|dylib|dll|exe|bin|lock|sqlite|db)$/i;
 const MAX_FILE_BYTES = 200_000;
+/** Upper bounds on content scanning for relevance ranking (keeps big repos fast and memory-flat). */
+const SCAN_MAX_FILES = 3000;
+const SCAN_MAX_BYTES = 16 * 1024 * 1024;
 
 export const approxTokens = (s: string) => Math.ceil(s.length / 4);
 
@@ -43,9 +46,39 @@ export function listFiles(cwd: string, limit = 5000): string[] {
   return files;
 }
 
+/** Files never sent to a model provider, even if they sit inside the project. */
+const SENSITIVE = [
+  /(^|\/)\.env(\..*)?$/i, /(^|\/)\.git\//, /(^|\/)\.git$/, /\.(pem|key|p12|pfx|keystore|jks)$/i,
+  /(^|\/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/, /(^|\/)\.(npmrc|pypirc|netrc|htpasswd)$/i,
+  /(^|\/)(credentials|secrets?)(\.[a-z]+)?$/i, /(^|\/)\.aws\//, /(^|\/)\.ssh\//,
+];
+
+export function isSensitive(rel: string): boolean {
+  return SENSITIVE.some((re) => re.test(rel));
+}
+
+/**
+ * Resolve `file` against `cwd` and return its real path only if it stays inside the project
+ * (after following symlinks) and isn't sensitive. Planner-requested paths are untrusted input.
+ */
+export function resolveInside(cwd: string, file: string): string | undefined {
+  try {
+    const root = realpathSync(cwd);
+    const real = realpathSync(resolve(root, file));
+    const rel = relative(root, real);
+    // Exact parent check: a root-level file named "..foo" is legitimate.
+    if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return undefined;
+    if (isSensitive(rel.split(sep).join("/"))) return undefined;
+    return real;
+  } catch {
+    return undefined; // missing file, broken symlink, unreadable dir
+  }
+}
+
 function readText(cwd: string, file: string): string | undefined {
   if (BINARY_EXT.test(file)) return undefined;
-  const p = join(cwd, file);
+  const p = resolveInside(cwd, file);
+  if (!p) return undefined;
   try {
     const st = statSync(p);
     if (!st.isFile() || st.size > MAX_FILE_BYTES) return undefined;
@@ -137,26 +170,34 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
   const log = git(cwd, ["log", "--oneline", "-5"]);
   if (log || status) push(`### git\nrecent commits:\n${log || "(none)"}\nstatus:\n${status || "(clean)"}`);
 
-  // 3. Rank files by keyword relevance
+  // 3. Rank files by keyword relevance. Path matches are free; content matches need a read,
+  //    so content scanning is bounded (path matches first) and file texts are not kept around.
   const scored = files.map((f) => {
     const lower = f.toLowerCase();
     let score = 0;
     for (const k of kws) if (lower.includes(k)) score += 8;
-    let text: string | undefined;
-    if (kws.length) {
-      text = readText(cwd, f);
-      if (text) {
-        const lt = text.toLowerCase();
-        for (const k of kws) {
-          let n = 0;
-          for (let i = lt.indexOf(k); i !== -1 && n < 10; i = lt.indexOf(k, i + k.length)) n++;
-          score += n;
-        }
+    return { f, score };
+  });
+  let scanned = 0;
+  let scannedBytes = 0;
+  if (kws.length) {
+    for (const s of [...scored].sort((a, b) => b.score - a.score)) {
+      if (scanned >= SCAN_MAX_FILES || scannedBytes >= SCAN_MAX_BYTES) break;
+      const text = readText(cwd, s.f);
+      if (!text) continue;
+      scanned++;
+      scannedBytes += text.length;
+      const lt = text.toLowerCase();
+      for (const k of kws) {
+        let n = 0;
+        for (let i = lt.indexOf(k); i !== -1 && n < 10; i = lt.indexOf(k, i + k.length)) n++;
+        s.score += n;
       }
     }
-    if (/(^|\/)(test|tests|__tests__|spec)\/|\.(test|spec)\./.test(lower)) score *= 0.7;
-    return { f, score, text };
-  });
+  }
+  for (const s of scored) {
+    if (/(^|\/)(test|tests|__tests__|spec)\/|\.(test|spec)\./.test(s.f.toLowerCase())) s.score *= 0.7;
+  }
   scored.sort((a, b) => b.score - a.score);
 
   // 4. Repo map: every path, plus outlines for relevant-ish files
@@ -166,7 +207,7 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
   const relevant = new Set(scored.filter((s) => s.score > 0).slice(0, 40).map((s) => s.f));
   for (const f of files) {
     const line = relevant.has(f)
-      ? `${f}\n${outline(scored.find((s) => s.f === f)?.text ?? readText(cwd, f) ?? "").map((l) => "    " + l).join("\n")}`
+      ? `${f}\n${outline(readText(cwd, f) ?? "").map((l) => "    " + l).join("\n")}`
       : f;
     const t = approxTokens(line);
     if (mapUsed + t > mapBudget) {
@@ -180,10 +221,10 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
 
   // 5. Full contents of top-ranked files until budget is spent
   const included: string[] = [];
-  for (const { f, score, text } of scored) {
+  for (const { f, score } of scored) {
     if (score <= 0) break;
     if (DOC_FILES.some(([n]) => n === f)) continue; // already included above
-    const body = text ?? readText(cwd, f);
+    const body = readText(cwd, f);
     if (!body) continue;
     const block = `### ${f}\n\`\`\`\n${body}\n\`\`\``;
     if (used + approxTokens(block) > budgetTokens) continue;
@@ -195,12 +236,20 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
   return { text: sections.join("\n\n"), files: included, tokens: used };
 }
 
-export function readFilesBlock(cwd: string, paths: string[], budgetTokens: number): string {
+/** Read files a model asked for. Paths are untrusted: containment + sensitivity rules apply. */
+export function readFilesBlock(cwd: string, paths: string[], budgetTokens: number, maxFiles = 20): string {
   const out: string[] = [];
   let used = 0;
-  for (const p of paths) {
-    const t = readText(cwd, p);
-    const block = t === undefined ? `### ${p}\n(not found or not a text file)` : `### ${p}\n\`\`\`\n${t}\n\`\`\``;
+  for (const p of [...new Set(paths)].slice(0, maxFiles)) {
+    let block: string;
+    if (!resolveInside(cwd, p)) {
+      block = existsSync(resolve(cwd, p))
+        ? `### ${p}\n(refused: outside the project or a sensitive file)`
+        : `### ${p}\n(not found)`;
+    } else {
+      const t = readText(cwd, p);
+      block = t === undefined ? `### ${p}\n(not a text file or too large)` : `### ${p}\n\`\`\`\n${t}\n\`\`\``;
+    }
     if (used + approxTokens(block) > budgetTokens) {
       out.push(`### ${p}\n(skipped: context budget)`);
       continue;

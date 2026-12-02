@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { terminateGroup, track } from "./proc.js";
 
 export interface VerifyFailure {
   cmd: string;
@@ -42,26 +43,44 @@ export function trimOutput(out: string, tailLines = 60, maxChars = 6000): string
 
 function runOne(cmd: string, cwd: string, timeoutMs: number): Promise<{ code: number; output: string }> {
   return new Promise((resolve) => {
-    const child = spawn(cmd, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CI: "1" } });
+    // detached: the shell and everything it starts (test runners, workers) share one process
+    // group, so a timeout kills the whole tree instead of orphaning grandchildren.
+    let child: ChildProcess;
+    try {
+      child = spawn(cmd, {
+        cwd, shell: true, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CI: "1" },
+      });
+    } catch (err) {
+      // Synchronous spawn failures (EPERM/EACCES/EINVAL) must not escape as exceptions.
+      return resolve({ code: 127, output: `[silica] failed to start: ${(err as Error).message}` });
+    }
+    track(child);
     let out = "";
     const cap = (b: Buffer) => {
       out += b.toString();
       if (out.length > 400_000) out = out.slice(-200_000);
     };
-    child.stdout.on("data", cap);
-    child.stderr.on("data", cap);
+    child.stdout!.on("data", cap);
+    child.stderr!.on("data", cap);
+    let timedOut = false;
+    let settled = false;
+    const settle = (code: number, output: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      resolve({ code, output });
+    };
     const t = setTimeout(() => {
-      out += `\n[silica] verify command timed out after ${timeoutMs / 1000}s`;
-      child.kill("SIGKILL");
+      timedOut = true;
+      terminateGroup(child.pid, 2000);
+      // A grandchild that escaped the group (setsid) can hold stdout open forever: don't wait on it.
+      setTimeout(() => settle(124, out + `\n[silica] verify command timed out after ${timeoutMs / 1000}s`), 4000).unref();
     }, timeoutMs);
     child.on("close", (code) => {
-      clearTimeout(t);
-      resolve({ code: code ?? 1, output: out });
+      if (timedOut) out += `\n[silica] verify command timed out after ${timeoutMs / 1000}s`;
+      settle(timedOut ? 124 : (code ?? 1), out);
     });
-    child.on("error", (e) => {
-      clearTimeout(t);
-      resolve({ code: 127, output: String(e) });
-    });
+    child.on("error", (e) => settle(127, String(e)));
   });
 }
 

@@ -1,5 +1,5 @@
 import type { RunEvent, RunRequest } from "../types.js";
-import { commonFatal, summarize, type Adapter, type ParseState } from "./runner.js";
+import { commonFatal, summarize, useStdin, type Adapter, type ParseState } from "./runner.js";
 
 /**
  * pi (pi-coding-agent) adapter.
@@ -16,6 +16,8 @@ export const piAdapter: Adapter = {
     if (req.systemAppend) args.push("--append-system-prompt", req.systemAppend);
     if (req.tools === "none") args.push("--no-tools");
     if (req.lean) args.push("--no-mcp", "--no-skills", "--no-prompt-templates");
+    // `pi -p` reads the prompt from stdin when no message argument is given.
+    if (useStdin(req.prompt)) return { cmd: "pi", args, stdin: req.prompt };
     args.push("--", req.prompt);
     return { cmd: "pi", args };
   },

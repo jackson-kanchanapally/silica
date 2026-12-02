@@ -1,12 +1,38 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
+import { terminateGroup, track } from "../proc.js";
 import { addUsage, emptyUsage, type RunEvent, type RunRequest, type RunResult } from "../types.js";
 
 export interface Command {
   cmd: string;
   args: string[];
   env?: Record<string, string>;
+  /** Written to the child's stdin (used for large prompts), then stdin is closed. */
+  stdin?: string;
 }
+
+/**
+ * Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN) and the whole argv+env at ~2 MiB,
+ * so a big context pack passed as an argument fails with E2BIG. Prompts above this size go
+ * through stdin instead (all three harnesses read the prompt from stdin).
+ */
+export const PROMPT_ARG_LIMIT = 64 * 1024;
+/** Hard ceiling: anything larger is a bug or a runaway context pack, not a prompt. */
+export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;
+/** No stdout at all for this long = the provider isn't answering. Harnesses stream events
+ *  (including thinking deltas) continuously while a model works, so this is generous. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
+
+export function promptBytes(s: string): number {
+  return Buffer.byteLength(s, "utf8");
+}
+
+/** True when the prompt should be sent via stdin rather than as an argument. */
+export function useStdin(prompt: string): boolean {
+  return promptBytes(prompt) > PROMPT_ARG_LIMIT;
+}
+
+export class PromptTooLargeError extends Error {}
 
 /** Each harness adapter = how to build the command + how to read its JSONL stream. */
 export interface Adapter {
@@ -24,7 +50,7 @@ export interface Adapter {
 /** Provider errors that retrying will never fix. */
 export function commonFatal(s: string): string | undefined {
   const m =
-    /(usage limit reached|quota|insufficient[_ ]credit|billing|payment required|invalid api key|unauthorized|authentication|\b401\b|\b403\b|model not found|unknown model|no such model|model is not supported|not supported when using)[^\n"]{0,200}/i.exec(s);
+    /(usage limit reached|quota|insufficient[_ ](credit|balance|funds)|\b402\b|billing|payment required|invalid api key|unauthorized|authentication|\b401\b|\b403\b|model not found|unknown model|no such model|model is not supported|not supported when using)[^\n"]{0,200}/i.exec(s);
   return m ? m[0].trim() : undefined;
 }
 
@@ -36,38 +62,39 @@ export interface ParseState {
 
 export type EventSink = (e: RunEvent) => void;
 
-/** Children run in their own process group, so Ctrl-C must be forwarded explicitly. */
-const active = new Set<number>();
-let sigintInstalled = false;
-function installSigint() {
-  if (sigintInstalled) return;
-  sigintInstalled = true;
-  process.on("SIGINT", () => {
-    for (const pid of active) {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {}
-    }
-    process.stderr.write("\n[silica] interrupted\n");
-    process.exit(130);
-  });
-}
-
 export async function runAdapter(
   adapter: Adapter,
   req: RunRequest,
   onEvent: EventSink = () => {},
 ): Promise<RunResult> {
-  const { cmd, args, env } = adapter.build(req);
+  const total = promptBytes(req.prompt) + promptBytes(req.systemAppend ?? "");
+  if (total > MAX_PROMPT_BYTES) {
+    throw new PromptTooLargeError(
+      `prompt is ${(total / 1024 / 1024).toFixed(1)} MiB (limit ${MAX_PROMPT_BYTES / 1024 / 1024} MiB); lower budgets.context_pack_tokens`,
+    );
+  }
+  const { cmd, args, env, stdin } = adapter.build(req);
   const started = Date.now();
-  const child = spawn(cmd, args, {
-    cwd: req.cwd,
-    env: { ...process.env, ...env },
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: true, // own process group so we can kill the whole tree
-  });
-  installSigint();
-  if (child.pid) active.add(child.pid);
+  let child: ChildProcess;
+  try {
+    child = spawn(cmd, args, {
+      cwd: req.cwd,
+      env: { ...process.env, ...env },
+      stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      detached: true, // own process group so we can kill the whole tree
+    });
+  } catch (err) {
+    // spawn() can throw synchronously (EPERM/EACCES in sandboxes or with an unreadable PATH
+    // entry, EINVAL…) instead of emitting 'error'. Treat it exactly like a missing binary.
+    const text = `failed to start ${cmd}: ${(err as Error).message}`;
+    onEvent({ type: "stderr", text });
+    return { finalText: "", usage: emptyUsage(), toolCalls: 0, exitCode: 127, error: text, durationMs: Date.now() - started };
+  }
+  track(child);
+  if (stdin !== undefined) {
+    child.stdin!.on("error", () => {}); // child may exit before reading everything (EPIPE)
+    child.stdin!.end(stdin);
+  }
 
   const state: ParseState = { texts: [], textsSinceLastTool: [] };
   let usage = emptyUsage();
@@ -76,19 +103,36 @@ export async function runAdapter(
   const stderrTail: string[] = [];
   let fatalError: string | undefined;
 
+  // Settles the run. Normally on 'close'; see the fallbacks below for when 'close' never comes.
+  let settle!: (code: number) => void;
+  const settled = new Promise<number>((resolve) => {
+    let done = false;
+    settle = (code) => {
+      if (!done) {
+        done = true;
+        resolve(code);
+      }
+    };
+  });
+
   const kill = (reason: NonNullable<RunResult["killedReason"]>) => {
     if (killedReason) return;
     killedReason = reason;
-    try {
-      process.kill(-child.pid!, "SIGTERM");
-    } catch {}
-    setTimeout(() => {
-      try {
-        process.kill(-child.pid!, "SIGKILL");
-      } catch {}
-    }, 5000).unref();
+    terminateGroup(child.pid);
+    // A process outside the group (e.g. a detached helper the harness spawned) can hold our
+    // stdout pipe open, so 'close' may never fire: enforce the limit regardless.
+    setTimeout(() => settle(137), 8000).unref();
   };
   const timer = setTimeout(() => kill("timeout"), req.timeoutMs);
+
+  // Stall watchdog: no output at all for `idleTimeoutMs` means the provider is not answering
+  // (throttling, a hung connection). Don't wait for the full step timeout.
+  const idleMs = req.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  let idle = setTimeout(() => kill("stalled"), idleMs);
+  const activity = () => {
+    clearTimeout(idle);
+    if (!killedReason) idle = setTimeout(() => kill("stalled"), idleMs);
+  };
 
   let lastError: string | undefined;
   const handle = (e: RunEvent) => {
@@ -114,6 +158,7 @@ export async function runAdapter(
 
   const rl = createInterface({ input: child.stdout! });
   rl.on("line", (line) => {
+    activity();
     const t = line.trim();
     if (!t.startsWith("{")) return;
     let obj: unknown;
@@ -124,27 +169,39 @@ export async function runAdapter(
     }
     for (const e of adapter.parse(obj, state)) handle(e);
   });
+  // Match fatal patterns per complete line: a raw chunk can end mid-message.
+  let stderrPartial = "";
+  const checkFatal = (line: string) => {
+    if (fatalError || !line.trim()) return;
+    const f = adapter.fatal?.(line);
+    if (f) {
+      fatalError = f;
+      kill("fatal");
+    }
+  };
   child.stderr!.on("data", (b: Buffer) => {
     const s = b.toString();
     stderrTail.push(s);
     if (stderrTail.length > 50) stderrTail.shift();
-    const f = adapter.fatal?.(s);
-    if (f && !fatalError) {
-      fatalError = f;
-      kill("fatal");
-    }
+    const lines = (stderrPartial + s).split("\n");
+    stderrPartial = lines.pop() ?? "";
+    if (stderrPartial.length > 64 * 1024) stderrPartial = stderrPartial.slice(-64 * 1024);
+    for (const l of lines) checkFatal(l);
   });
 
-  const exitCode: number = await new Promise((resolve) => {
-    child.on("error", (err) => {
-      stderrTail.push(String(err));
-      resolve(127);
-    });
-    child.on("close", (code) => resolve(code ?? 1));
+  child.on("error", (err) => {
+    stderrTail.push(String(err));
+    settle(127);
   });
+  child.on("close", (code) => settle(code ?? 1));
+  // The process itself exited but something else still holds the pipe: give stdout a moment
+  // to drain, then stop waiting.
+  child.on("exit", (code) => setTimeout(() => settle(code ?? 1), 3000).unref());
+  const exitCode = await settled;
   clearTimeout(timer);
-  if (child.pid) active.delete(child.pid);
+  clearTimeout(idle);
   rl.close();
+  checkFatal(stderrPartial); // last line without a trailing newline
 
   const finalText = adapter.finalText(state);
   if (exitCode !== 0 && !finalText) {

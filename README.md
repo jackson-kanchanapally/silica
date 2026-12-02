@@ -23,10 +23,13 @@ your prompt ─▶ polish (cheap) ─▶ plan (strong, high thinking) ─▶ exe
 | Context bloat | A fresh session per step with only that step's context, a lean tool surface (no MCP or skills), and a stable prompt prefix so provider caching hits |
 | Unsafe edits | Works on a `silica/…` branch with a checkpoint commit per step; `silica undo` discards everything |
 
+> 📖 **New here? Read the [User Guide](docs/GUIDE.md)**: install, setup, workflows, configuration, troubleshooting.
+
 ## Install
 
 ```bash
-npm install -g silica-code      # (not yet published; for now: git clone && npm i && npm run build && npm link)
+git clone https://github.com/jackson-kanchanapally/silica.git
+cd silica && npm install && npm run build && npm link   # npm package `silica-code` coming soon
 ```
 
 Requires Node ≥ 20 and at least one of `pi`, `opencode` or `codex`, already logged in. Silica never handles API keys; it drives your harnesses, which use your existing credentials and subscriptions.
@@ -35,43 +38,50 @@ Requires Node ≥ 20 and at least one of `pi`, `opencode` or `codex`, already lo
 
 ```bash
 cd your-project
-silica init --planner pi:openai-codex/gpt-5.5:high --executor pi:deepseek/deepseek-flash
-silica doctor
+silica init       # picks the strongest model you can use as planner, a cheap one as executor
 silica run "add per-IP rate limiting to the public API, 100 req/min, return 429 with Retry-After"
 ```
 
-Mix harnesses freely. For example, plan with Codex on your ChatGPT subscription and execute with opencode on a cheap provider:
+**Silica doesn't hard-code models.** `silica init` reads the models your own pi/opencode are logged in to, ranks them by strength (price is the proxy: providers charge most for their flagship), and **pings** them strongest-first. Models your account can't use (plan restrictions, exhausted quota, no credit) are skipped. The planner gets the strongest model that actually answers, at the strongest sensible thinking level *that model accepts*. The executor gets the cheapest working model, preferring the planner's own provider.
 
-```bash
-silica run --planner codex:gpt-5.5:high --executor opencode:openrouter/qwen/qwen3-coder "…"
 ```
+▸ Finding the best models you can use
+  planner: trying the strongest models first…
+    ✗ pi:openai-codex/gpt-6-astra  The 'gpt-6-astra' model is not supported when using Codex with a ChatGPT account.
+    …
+  ✓ planner:  pi:openai-codex/gpt-5.6-terra:xhigh  $2/$12 per 1M in/out · #5 of 40 by strength, strongest that answered
+  ✓ executor: pi:openai-codex/gpt-6-luna  $0.1/$0.5 per 1M in/out · cheapest working model from the same provider
+```
+
+See the full ranking any time with `silica models`. To choose yourself, pass `--planner`/`--executor` to `init` or to any command.
 
 ### Model spec format
 
-`harness:provider/model[:thinking]`, where `thinking` is one of `off | minimal | low | medium | high | xhigh | max`.
-List models with `pi --list-models` or `opencode models`.
+`harness:provider/model[:thinking]`, where `thinking` is one of `off | minimal | low | medium | high | xhigh | max`. Planner and executor may use different harnesses.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `silica init` | Detect harnesses and the test command, write `.silica/config.yaml` |
-| `silica doctor` | Check harnesses, auth and model availability |
+| `silica init` | Detect harnesses and the test command, pick and verify models, write `.silica/config.yaml` |
+| `silica models` | List every model your pi/opencode can use, ranked by strength |
+| `silica doctor [--ping]` | Check harnesses, auth and model availability |
 | `silica run "<task>"` | Full pipeline (asks for plan approval; `--yes` to skip) |
 | `silica plan "<task>"` | Stop after planning. Edit `.silica/runs/<id>/plan.json` if you like… |
 | `silica exec [run-id]` | …then execute the saved plan |
 | `silica report [run-id]` | Token and cost ledger per phase and model |
-| `silica undo [run-id]` | Delete the run's branch and return to where you started |
+| `silica bench` | Run the benchmark: Silica vs the strong model alone vs the cheap model alone, scored by hidden tests |
+| `silica undo [run-id] [--yes]` | Delete the run's branches and return to where you started (asks first; `--yes` for scripts) |
 
 Flags: `--planner`, `--executor`, `--mid` (escalation tier), `--yes`, `--no-review`, `--no-check`, `-C <dir>`, `-f <task-file>`.
 
 ## Config (`.silica/config.yaml`)
 
 ```yaml
-planner:  pi:openai-codex/gpt-5.5:high
-executor: pi:deepseek/deepseek-flash
-mid:      pi:google/gemini-3.5-flash          # optional escalation tier
-# reviewer: defaults to planner
+planner:  <written by `silica init`: your strongest working model>
+executor: <written by `silica init`: a cheap working model>
+# mid:      <spec>                    # optional escalation tier
+# reviewer: <spec>                    # defaults to planner
 budgets:
   context_pack_tokens: 20000   # what the planner sees
   step_max_tool_calls: 40      # runaway-loop guard per executor run
@@ -80,15 +90,16 @@ budgets:
 policy:
   approve_plan: true
   executability_check: true
-  final_review: auto           # auto (skip for trivial) | always | never
+  final_review: auto           # auto: review non-trivial tasks against the spec (light thinking unless hard/escalated)
   executor_retries: 2
   lean_executor: true          # disable MCP/skills/plugins for the executor
+  adaptive_thinking: true      # same planner model, lighter reasoning for routine phases; hard tasks keep full thinking
   git_branch: true
   checkpoint_commits: true
   require_clean_tree: true
 verify: ["npm test"]           # auto-detected by `silica init`
 prices:                        # optional, USD per 1M tokens, for harnesses that don't report cost (codex)
-  gpt-5.5: { input: 1.25, output: 10, cacheRead: 0.125 }
+  <model-id>: { input: 1.25, output: 10, cacheRead: 0.125 }
 ```
 
 `~/.config/silica/config.yaml` provides user-wide defaults; the project file overrides it.
@@ -126,9 +137,11 @@ Silica injects its opencode agents through `OPENCODE_CONFIG_CONTENT`, so nothing
 
 ```bash
 npm install
-npm test            # build + unit tests
+npm test            # build + all tests (~4s, no network, no API keys)
 node dist/cli.js --help
 ```
+
+The test suite drives the whole pipeline with a scripted fake model runner ([src/test/fake.ts](src/test/fake.ts)): escalation ladder, BLOCKED/fatal handling, JSON repair, budgets, git branching and undo. It also exercises the real process machinery (stdin prompts, timeouts and process-group kills, fail-fast errors) through a small Node script standing in for a harness.
 
 Prompts live in [`prompts/`](prompts/) as plain Markdown. Improving them is the easiest high-impact contribution. Adapters live in [`src/adapters/`](src/adapters/): each one is a command builder plus a JSONL event parser.
 

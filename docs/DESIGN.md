@@ -258,32 +258,39 @@ The "strong-only" figure is an **estimate** and is labeled as one. Real comparis
 
 ## 7. Configuration
 
-`.silica/config.yaml` in the repo, which overrides `~/.config/silica/config.yaml`:
+`.silica/config.yaml` in the repo, which overrides `~/.config/silica/config.yaml`. This matches the schema in `src/config.ts`:
 
 ```yaml
-profiles:
-  default:
-    planner:  { harness: codex,    model: "openai/<strong-model>",     thinking: high }
-    executor: { harness: opencode, model: "<provider>/<cheap-model>",  thinking: low  }
-    mid:      { harness: opencode, model: "<provider>/<mid-model>",    thinking: medium }
-    reviewer: planner              # alias
-  local:
-    planner:  { harness: pi, model: "anthropic/<strong-model>", thinking: high }
-    executor: { harness: pi, model: "ollama/<local-model>" }
+# Roles: "harness:provider/model[:thinking]" or { harness, model, thinking }
+planner:  codex:<strong-model>:high
+executor: opencode:<provider>/<cheap-model>:low
+mid:      opencode:<provider>/<mid-model>:medium   # optional escalation tier
+# reviewer: <spec>                                 # optional, defaults to planner
 
 budgets:
-  context_pack_tokens: 20000
-  step: { max_turns: 25, max_tokens: 150000, timeout: 10m }
-  task: { max_cost_usd: 2.00 }      # hard stop
+  context_pack_tokens: 20000     # what the planner sees
+  step_max_tool_calls: 40        # runaway-loop guard per executor run
+  step_timeout_min: 10
+  planner_timeout_min: 10
+  task_max_cost_usd: 5           # hard stop
 
 policy:
-  approve_plan: true                # human gate before execution (--yes to skip)
-  final_review: auto                # auto | always | never
-  git: { branch: true, checkpoint_commits: true, require_clean_tree: true }
+  approve_plan: true             # human gate before execution (--yes to skip)
+  executability_check: true      # skipped automatically for single low-difficulty plans
+  final_review: auto             # auto (skip for trivial) | always | never
+  executor_retries: 2
+  lean_executor: true            # no MCP/skills/plugins for the executor
+  git_branch: true
+  checkpoint_commits: true
+  require_clean_tree: true
 
-verify:
-  default: ["npm test"]             # auto-detected by `silica init`
+verify: ["npm test"]             # auto-detected by `silica init` when empty
+
+prices:                          # optional, USD per 1M tokens, for harnesses that don't report cost
+  <model-id>: { input: 1.25, output: 10, cacheRead: 0.125 }
 ```
+
+Not built yet: named **profiles** (e.g. `default` vs `local`), selected with `--profile`. Until then, use the user-level vs. project-level files and the `--planner/--executor/--mid` flags.
 
 ## 8. Safety & trust
 
@@ -334,15 +341,15 @@ Prompts are **versioned files**, not strings in code, so contributors can improv
 ## 11. CLI surface
 
 ```
-silica init                 # detect harnesses, test command, write .silica/config.yaml
-silica doctor               # check installed/authed harnesses and version compatibility
+silica init [--planner S --executor S]   # detect harnesses + test command, write .silica/config.yaml
+silica doctor [--ping]      # harnesses, auth, exact model match; --ping sends a real 1-line prompt
 silica run "<task>"         # full pipeline
 silica plan "<task>"        # stop after the plan (writes .silica/runs/<id>/plan.json)
-silica exec <plan.json>     # execute an existing (possibly hand-edited) plan
+silica exec [run-id]        # execute a saved (possibly hand-edited) plan; re-runs get a fresh branch
 silica report [run-id]      # token/cost ledger
-silica bench [--suite smoke]
-silica undo [run-id]
-silica mcp                  # start MCP server
+silica undo [run-id]        # delete the run's branches, return to the starting branch/commit
+silica bench [--suite smoke]   # planned
+silica mcp                     # planned: MCP server
 ```
 
 ## 12. Roadmap

@@ -9,8 +9,8 @@ The executor model asked these questions before starting:
 ```json
 {{questions}}
 ```
-Answer each one precisely and decisively. The answers are attached to the steps as notes.
+Answer each one precisely and decisively, one answer per question id. The answers are attached to the steps as notes.
 Reply with ONLY JSON in a ```json block:
 ```json
-{ "answers": [ { "step": "s1", "answer": "…" } ] }
+{ "answers": [ { "id": "q1", "answer": "…" } ] }
 ```

@@ -31,6 +31,8 @@ export interface RunRequest {
   tools: ToolMode;
   /** Kill the run after this many tool calls (runaway-loop guard). */
   maxToolCalls?: number;
+  /** Kill the run if the harness prints nothing for this long (provider stall). */
+  idleTimeoutMs?: number;
   timeoutMs: number;
   /** Disable MCP/skills etc. in the harness to shrink per-turn overhead. */
   lean?: boolean;
@@ -49,7 +51,7 @@ export interface RunResult {
   usage: Usage;
   toolCalls: number;
   exitCode: number;
-  killedReason?: "timeout" | "tool-budget" | "fatal";
+  killedReason?: "timeout" | "tool-budget" | "fatal" | "stalled";
   fatalError?: string;
   /** Last in-stream error, if any. */
   error?: string;

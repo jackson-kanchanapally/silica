@@ -9,5 +9,8 @@ Your plan is the only thing that model gets, so make it executable without guess
 - "acceptance": observable conditions for this step.
 - "verify": shell commands that exit non-zero if the step is wrong (build, typecheck, a targeted test). Use the project's real tooling. Use [] if there is genuinely nothing cheap to run. Never put destructive, network or git push commands here.
 - "difficulty": "high" only for steps that need real reasoning; these go to a stronger model.
-- Prefer few, solid steps over many tiny ones. Tests usually belong in the same step as the code they test, or right after it.
+- Steps are expensive: every step starts a fresh executor session that has to load its files again. Use ONE step unless a later part can only be written correctly after an earlier part is verified; most tasks need 1-2 steps. Tests belong in the same step as the code they test.
+- List every file a step reads or modifies under "files": their current contents are handed to the executor, so it doesn't spend turns searching for them.
+- Be concise. Write what the executor would otherwise get wrong, not what any competent developer would do anyway.
+- Copy exact identifiers, error messages, id/number formats and edge-case rules from the spec VERBATIM into the step that implements them. Never paraphrase them.
 - Do not plan work outside the task spec.

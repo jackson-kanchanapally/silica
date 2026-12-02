@@ -3,3 +3,4 @@ dist/
 .silica/runs/
 *.log
 .DS_Store
+.silica/bench/

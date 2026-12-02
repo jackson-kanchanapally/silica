@@ -6,13 +6,19 @@ export const color = {
   dim: c("2"), bold: c("1"), red: c("31"), green: c("32"), yellow: c("33"), blue: c("34"), cyan: c("36"), magenta: c("35"),
 };
 
+/** SILICA_QUIET=1 silences progress output (used by the test suite). */
+const out = (s: string) => {
+  if (!process.env.SILICA_QUIET) console.log(s);
+};
 export const log = {
-  phase: (s: string) => console.log("\n" + color.bold(color.cyan("▸ " + s))),
-  info: (s: string) => console.log("  " + s),
-  dim: (s: string) => console.log(color.dim("  " + s)),
-  ok: (s: string) => console.log(color.green("  ✓ " + s)),
-  warn: (s: string) => console.log(color.yellow("  ! " + s)),
-  err: (s: string) => console.error(color.red("  ✗ " + s)),
+  phase: (s: string) => out("\n" + color.bold(color.cyan("▸ " + s))),
+  info: (s: string) => out("  " + s),
+  dim: (s: string) => out(color.dim("  " + s)),
+  ok: (s: string) => out(color.green("  ✓ " + s)),
+  warn: (s: string) => out(color.yellow("  ! " + s)),
+  err: (s: string) => {
+    if (!process.env.SILICA_QUIET) console.error(color.red("  ✗ " + s));
+  },
 };
 
 export const interactive = () => Boolean(process.stdin.isTTY && process.stdout.isTTY);

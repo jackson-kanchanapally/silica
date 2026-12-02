@@ -1,0 +1,6 @@
+{
+  "id": "slugify",
+  "repo": "shop",
+  "size": "small",
+  "prompt": "Add a `slugify(text, maxLength = 80)` function, exported from a new module `src/text.js`.\n\nRules, applied in this order:\n1. If `text` is not a string, throw a `TypeError`.\n2. Remove diacritics (e.g. \"Crème\" becomes \"Creme\") and lowercase the text.\n3. Replace every run of characters that are not `a-z` or `0-9` with a single hyphen `-`.\n4. Remove leading and trailing hyphens.\n5. If the result is longer than `maxLength`, cut it to `maxLength` characters and then remove any trailing hyphen.\n\nExamples: `slugify(\"Hello, World!\")` is `\"hello-world\"`; `slugify(\"  Crème Brûlée  \")` is `\"creme-brulee\"`; `slugify(\"abc def ghi\", 4)` is `\"abc\"`.\n\nAdd tests for it in `test/text.test.js`."
+}

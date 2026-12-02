@@ -11,6 +11,7 @@ export interface RunMeta {
   base?: string;       // commit sha execution started from
   baseBranch?: string;
   branch?: string;     // silica/<slug> branch, if created
+  previousBranches?: string[]; // branches from earlier `silica exec` attempts of this run
   note?: string;
 }
 
