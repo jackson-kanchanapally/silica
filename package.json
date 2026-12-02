@@ -1,0 +1,43 @@
+{
+  "name": "silica-code",
+  "version": "0.1.0",
+  "description": "Strong model plans, cheap model executes. A token optimizer for pi, opencode and Codex CLI.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "silica": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "prompts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "test": "npm run build && node --test \"dist/test/**/*.test.js\"",
+    "prepublishOnly": "npm test"
+  },
+  "keywords": [
+    "llm",
+    "agents",
+    "tokens",
+    "cost",
+    "planner",
+    "pi",
+    "opencode",
+    "codex"
+  ],
+  "dependencies": {
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
+}

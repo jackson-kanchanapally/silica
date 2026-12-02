@@ -1,0 +1,364 @@
+# Silica — Design & Plan
+
+> Name: **Silica** (CLI `silica`, npm package `silica-code`; the bare `silica` name is taken on npm).
+>
+> Status: v0.1 alpha implemented · 2026-12-02. Phase 1 (MVP) and parts of Phase 2 (escalation ladder, executability check, triage, review, all three adapters) are built as a single package under `src/`. The monorepo split in §10 is deferred until the MCP server and plugins exist.
+>
+> Harness behaviors found during implementation, which adapters must handle:
+> - **opencode** silently retries provider errors (e.g. free-tier quota) forever. Silica runs it with `--print-logs --log-level ERROR` and kills it on fatal errors.
+> - **pi** reports provider errors inside the stream (`stopReason: "error"`) and still exits 0.
+> - Models listed by a harness are not necessarily usable on the account (e.g. ChatGPT-login Codex). `silica doctor --ping` sends a real one-line prompt to each role.
+
+## 1. What it is
+
+Silica is an open-source orchestrator that sits **on top of the coding agents you already use**: **pi**, **opencode** and **Codex CLI**. It splits a coding task between two kinds of models:
+
+| Role | Model | What it does | Token profile |
+|---|---|---|---|
+| **Planner** | Strong, high thinking (e.g. top-tier Claude / GPT / Gemini) | Polishes the request, reads a compact context pack, writes a precise, checkable plan | Few turns, small input, high value per token |
+| **Executor** | Cheap/fast (small Claude/GPT, Qwen, DeepSeek, local models…) | Runs the agent loop: reads files, edits, runs tests | Many turns, large input. This is where most tokens go |
+| **Reviewer** (optional) | Strong | Reviews the final *diff* against the acceptance criteria | Small input (a diff), high leverage |
+
+**The core bet:** in agentic coding, most tokens are spent in the *execution loop*: re-reading files, tool output, and the transcript re-sent every turn. That work goes to a cheap model. The expensive model only does the part where intelligence matters most: deciding *what* to do and checking *whether it was done*.
+
+### Goals
+1. **Quality:** pass rate on real tasks within ~5–10% of running the strong model alone.
+2. **Cost:** ≤ 40% of the strong-model-alone cost on medium tasks. *These are targets to measure (§9), not claims.*
+3. **Harness-agnostic:** works with pi, opencode and Codex, and the planner and executor may use **different** harnesses (e.g. plan with Codex on a ChatGPT subscription, execute with opencode on a cheap provider).
+4. **No new credentials:** Silica never handles API keys. It drives the harnesses, which already hold your auth and subscriptions.
+5. **Honest accounting:** every run produces a token and cost ledger and an estimate of what the strong model alone would have cost.
+
+### Non-goals (v1)
+- Building another coding agent or tool loop. We orchestrate; harnesses execute.
+- A proxy or gateway that rewrites API traffic.
+- A GUI. CLI first, with in-harness integrations.
+
+## 2. Why naive "big plans, small executes" fails, and how we handle it
+
+| Failure mode | Mitigation in Silica |
+|---|---|
+| Planner cost eats the savings on small tasks | **Triage** (§4.2): trivial tasks skip the planner; very hard tasks go straight to the strong model |
+| Vague plans: the small model guesses and drifts | **Plan schema** with acceptance criteria, file targets and verify commands per step, plus an **executability check** in which the executor lists its questions *before* starting (§4.4) |
+| Small model "finishes" but the work is wrong | **Deterministic verification gates** (tests, typecheck, lint, custom commands) after every step |
+| Small model gets stuck in a loop and burns tokens | Per-step **turn and token budgets**, then an **escalation ladder** (§4.6) |
+| Transcript bloat across a long task | **Fresh executor session per step** with only that step's context |
+| The plan goes stale as the code changes | **Checkpoint replanning**: the planner sees a diff summary and amends only the remaining steps |
+| Hidden per-turn overhead (MCP tool schemas, skills, context files) | Executor runs with a **minimal tool surface** (`pi --no-mcp --no-skills`, a restricted opencode agent, etc.) |
+
+## 3. Architecture
+
+```
+                    ┌──────────────────────────────────────────────────────────┐
+ user prompt ──────▶│ 1. Intake & Polish ──▶ TaskSpec                           │
+                    │ 2. Triage ──────────▶ trivial │ standard │ hard           │
+                    │ 3. Context Pack (deterministic: repo map, grep, git)     │
+                    │ 4. Plan  (PLANNER, high thinking) ──▶ Plan JSON           │
+                    │ 5. Executability check (EXECUTOR asks questions)         │
+                    │ 6. Approve gate (show plan + cost estimate)              │
+                    │ 7. For each step:                                        │
+                    │      execute (EXECUTOR) → verify → retry/escalate        │
+                    │      checkpoint commit; replan if needed                 │
+                    │ 8. Final review (REVIEWER on the diff)                   │
+                    │ 9. Ledger & report                                       │
+                    └───────────────┬──────────────────────────────────────────┘
+                                    │ Runner interface
+              ┌─────────────────────┼─────────────────────┐
+         pi adapter          opencode adapter        codex adapter
+     pi -p --mode json     opencode run --format    codex exec --json
+     (or --mode rpc)       json (or serve + SDK)    (--output-schema)
+```
+
+### 3.1 Runner (adapter) interface
+
+Every harness is wrapped in the same small interface. The core never knows which harness it is talking to.
+
+```ts
+interface Runner {
+  id: "pi" | "opencode" | "codex";
+  detect(): Promise<{ installed: boolean; version?: string; authed?: boolean }>;
+  run(req: RunRequest): AsyncIterable<RunEvent>;   // streamed, normalized events
+}
+
+interface RunRequest {
+  prompt: string;
+  systemAppend?: string;          // role instructions (planner / executor)
+  model: string;                  // "provider/model"
+  thinking?: "off" | "low" | "medium" | "high" | "max";
+  cwd: string;
+  tools: "none" | "read-only" | "edit";  // mapped to harness flags
+  outputSchema?: JSONSchema;      // for structured planner output
+  budget: { maxTurns?: number; maxTokens?: number; timeoutMs: number };
+}
+
+type RunEvent =
+  | { type: "text"; text: string }
+  | { type: "tool"; name: string; summary: string }
+  | { type: "usage"; input: number; output: number; cacheRead?: number; cacheWrite?: number; costUsd?: number }
+  | { type: "done"; finalText: string; exitCode: number };
+```
+
+### 3.2 Adapter mapping (verified against local CLIs: pi 1.1.0, opencode 1.19.0)
+
+| Concern | pi | opencode | Codex CLI |
+|---|---|---|---|
+| Headless run | `pi -p "<prompt>"` | `opencode run "<prompt>"` | `codex exec "<prompt>"` |
+| Machine output | `--mode json` (or `--mode rpc` for a long-lived process) | `--format json` | `--json` (JSONL) |
+| Model | `--model provider/id` | `-m provider/model` | `--model <id>` |
+| Thinking | `--thinking off…max` or `--model id:<level>` | `--variant high\|max\|minimal` | `-c model_reasoning_effort=<level>` *(verify)* |
+| Extra instructions | `--append-system-prompt` | custom agent via `--agent silica-executor` | prompt prefix / `AGENTS.md` |
+| Restrict tools | `--tools`, `--exclude-tools`, `--no-mcp`, `--no-skills`, `-nc` | agent permissions in the agent definition | `--sandbox read-only\|workspace-write` |
+| Structured output | parse the final JSON and validate | parse the final JSON and validate | **`--output-schema file.json`**, `-o last.txt` |
+| Ephemeral session | `--no-session` | new session per run | default per `exec` |
+| Long-lived / SDK | `--mode rpc` | `opencode serve` + `@opencode-ai/sdk` | `codex mcp-server` |
+
+Codex isn't installed on the dev machine yet. Its flags come from the [official non-interactive docs](https://developers.openai.com/codex/noninteractive) and must be confirmed in Phase 0.
+
+Adapters pin the harness versions they support. `silica doctor` reports any mismatch, and contract tests per adapter run in CI against the real CLIs.
+
+## 4. Pipeline in detail
+
+### 4.1 Intake & prompt polish → `TaskSpec`
+
+The raw prompt is rewritten into a structured spec. This runs on the **executor model** because it's cheap, and the planner corrects it later if needed.
+
+```yaml
+goal: "Add per-IP rate limiting to the public API"
+context: "Express app in src/server; Redis already available"
+requirements:
+  - "Limit 100 req/min per IP on /api/public/*"
+  - "Return 429 with Retry-After header"
+non_goals: ["No changes to authenticated routes"]
+acceptance:
+  - "npm test passes"
+  - "New tests cover limit exceeded and reset"
+assumptions:            # never silently invented; always shown to the user
+  - "Use existing Redis client in src/lib/redis.ts"
+open_questions: []      # if ambiguity is high → ask the user (max 3) in interactive mode
+```
+
+Rule: polishing **clarifies and structures**. It never adds scope. Anything inferred goes under `assumptions` and is visible to the user.
+
+### 4.2 Triage
+
+A cheap classification decides the route (heuristics first, small-model call when unclear):
+
+| Route | Signal | Path |
+|---|---|---|
+| **trivial** | single file, rename, typo, config tweak | Polished prompt → executor directly. No planner. |
+| **standard** | multi-file feature or fix with clear acceptance | Full pipeline |
+| **hard** | architecture, concurrency, security-sensitive, novel algorithm, vague spec | Planner writes **code-level guidance** (signatures and key snippets) for risky steps, or the user opts for strong-model execution |
+
+The router logs its decision and the outcome. In Phase 4 those logs train better routing (§8).
+
+### 4.3 Context pack (deterministic, no LLM)
+
+The planner shouldn't spend expensive tokens exploring. Silica builds a budgeted pack (default ~15–25k tokens):
+- repo map: file tree plus symbol outline (tree-sitter), ranked by relevance to the TaskSpec keywords
+- contents of the top-N relevant files or functions
+- `AGENTS.md` / `CLAUDE.md` / README excerpts, package manifest, test command
+- `git status` and recent commits touching the relevant files
+
+If the planner needs more, it can request specific files in one extra round (`need_files: [...]`) rather than running a free-form tool loop.
+
+### 4.4 Plan (planner) → `Plan` JSON
+
+```jsonc
+{
+  "summary": "Add Redis-backed rate limiter middleware for public routes",
+  "steps": [
+    {
+      "id": "s1",
+      "title": "Create rate limiter middleware",
+      "files": { "create": ["src/middleware/rateLimit.ts"], "read": ["src/lib/redis.ts"] },
+      "instructions": "Implement rateLimit({ windowMs, max }) using INCR + EXPIRE on key `rl:<ip>` ...",
+      "guidance": "export function rateLimit(opts: { windowMs: number; max: number }): RequestHandler",
+      "constraints": ["Do not modify src/lib/redis.ts", "No new dependencies"],
+      "acceptance": ["Returns 429 with Retry-After when count > max"],
+      "verify": ["npx tsc --noEmit"],
+      "depends_on": [],
+      "difficulty": "low"          // drives executor choice and budgets
+    }
+  ],
+  "final_verify": ["npm test"],
+  "risks": ["Clock skew across instances — acceptable for v1"]
+}
+```
+
+How detailed the plan is depends on the executor's strength: a weaker executor gets more explicit `instructions` and `guidance`. The planner is told which executor model will run each step.
+
+**Executability check:** before execution, the executor model reads the plan and answers: *"Can you do each step without guessing? List questions."* If it has questions, the planner answers them inline. This costs one cheap call plus one short strong call, and catches most vague plans before tokens are burned.
+
+### 4.5 Execute → verify
+
+For each step, in dependency order:
+1. Start a **fresh executor session** with the role prompt, the step, the relevant file list and a one-paragraph summary of previous steps. Never the full prior transcript.
+2. Enforce budgets (max turns, tokens, time).
+3. Run the step's `verify` commands. Feed back only a **trimmed failure output** (failing test names plus the last ~60 lines), not the whole log.
+4. On success, make a **checkpoint commit** on the `silica/<task>` branch so rollback is one command.
+
+Executor prompt template (abridged):
+```
+You are executing ONE step of a reviewed plan. Do exactly this step; do not refactor or
+expand scope. Touch only the listed files unless strictly necessary (then explain why).
+When done, reply with: DONE + one-line summary, or BLOCKED + the specific question.
+<step json>
+```
+
+### 4.6 Escalation ladder
+
+```
+executor retry (with trimmed error)  ×2
+  → mid-tier model on the same step   ×1
+    → planner amends the step (or splits it)   → back to the executor
+      → planner model executes the step itself
+        → stop and report to the user
+```
+Each escalation is logged with the reason. Steps that often need escalation help tune routing.
+
+### 4.7 Final review (optional, on by default for standard and hard)
+
+The planner receives the **git diff plus the TaskSpec acceptance list** (not the transcript) and returns `approve` or a list of concrete fix steps, which go back through §4.5. A diff is small, so this is the cheapest high-value use of the strong model.
+
+### 4.8 Ledger & report
+
+Every call records harness, model, phase, step, tokens (input, output, cache) and cost. Cost comes from harness-reported usage when available, otherwise a price table (sourced from models.dev, which opencode also uses). The report shows:
+
+```
+Task: add rate limiting              Result: ✅ all checks pass
+Phase        Model              In tok   Out tok   Cost
+polish       small              3.1k     0.6k      $0.001
+plan         strong (high)      21.4k    4.2k      $0.21
+execute ×4   small              188k     9.8k      $0.06
+review       strong             6.3k     0.9k      $0.05
+Total                                              $0.32
+Est. strong-only (same transcript size)            $1.41   → 77% saved
+```
+
+The "strong-only" figure is an **estimate** and is labeled as one. Real comparisons come from the benchmark (§9).
+
+## 5. Token-saving techniques (summary)
+
+1. Expensive model never runs the tool loop. It sees a curated pack, a plan and a diff.
+2. Fresh context per step, with no ever-growing transcript.
+3. Minimal executor tool surface: disable MCP, skills and unused tools (their schemas are re-sent every turn).
+4. Trimmed tool output for verify failures.
+5. **Prompt-cache-friendly ordering**: a stable prefix (role prompt, repo map, plan) and the variable step last, so providers' prompt caching hits across steps.
+6. Triage, so the planner is skipped where it doesn't pay.
+7. Budgets and early escalation, so stuck loops don't burn tokens.
+8. (Later) **Plan cache**: reuse plans for repeated task shapes, such as "add endpoint like X".
+
+## 6. Integration modes
+
+1. **Standalone CLI** (MVP): `silica run "add rate limiting"`. This mode works with all three harnesses.
+2. **MCP server**: `silica mcp` exposes `silica_plan`, `silica_delegate_step` and `silica_report`. Any MCP-capable harness (Codex, opencode, pi) can then let its *strong* session delegate grunt work to a cheap model mid-conversation.
+3. **Native integrations** (Phase 3):
+   - **pi extension**: a `/silica` command and a `delegate` tool inside the pi TUI (`pi install silica`).
+   - **opencode**: ship `silica-planner` and `silica-executor` agent definitions plus a plugin (`opencode plugin silica`), so it works natively with opencode's agent and subagent system.
+   - **Codex**: via the MCP server plus an `AGENTS.md` snippet that tells Codex when to delegate.
+
+## 7. Configuration
+
+`.silica/config.yaml` in the repo, which overrides `~/.config/silica/config.yaml`:
+
+```yaml
+profiles:
+  default:
+    planner:  { harness: codex,    model: "openai/<strong-model>",     thinking: high }
+    executor: { harness: opencode, model: "<provider>/<cheap-model>",  thinking: low  }
+    mid:      { harness: opencode, model: "<provider>/<mid-model>",    thinking: medium }
+    reviewer: planner              # alias
+  local:
+    planner:  { harness: pi, model: "anthropic/<strong-model>", thinking: high }
+    executor: { harness: pi, model: "ollama/<local-model>" }
+
+budgets:
+  context_pack_tokens: 20000
+  step: { max_turns: 25, max_tokens: 150000, timeout: 10m }
+  task: { max_cost_usd: 2.00 }      # hard stop
+
+policy:
+  approve_plan: true                # human gate before execution (--yes to skip)
+  final_review: auto                # auto | always | never
+  git: { branch: true, checkpoint_commits: true, require_clean_tree: true }
+
+verify:
+  default: ["npm test"]             # auto-detected by `silica init`
+```
+
+## 8. Safety & trust
+
+- **Work on a branch** (`silica/<slug>`) with checkpoint commits. Never touch the user's working branch directly. `silica undo` resets it.
+- Executors run inside the harness's own sandbox and permission model. Silica never enables "auto-approve everything" unless the user opts in.
+- Hard **cost ceiling** per task.
+- **No telemetry** by default. The ledger stays local (`.silica/runs/`).
+- Prompts and plans are stored locally so runs can be inspected, replayed and shared as bug reports (with a redaction pass for secrets).
+
+## 9. Evaluation (what makes this credible as open source)
+
+`silica bench` runs a task suite three ways and publishes the table:
+
+| Config | Pass rate | Total cost | Tokens | Wall time | Escalation rate |
+|---|---|---|---|---|---|
+| strong-only | baseline | baseline | | | — |
+| cheap-only | | | | | — |
+| **silica** (strong plans, cheap executes) | target ≥ 90–95% of baseline | target ≤ 40% of baseline | | | |
+
+- **Suite:** ~30 self-contained fixture repos with hidden tests (bug fixes, small features, refactors, multi-file changes), plus an optional SWE-bench-Lite subset.
+- Run each config multiple times and report variance, since a single run is noise.
+- Every prompt or routing change must not regress the bench. CI runs a small smoke subset.
+
+## 10. Tech choices
+
+- **TypeScript on Node ≥ 20**: same ecosystem as pi and opencode, uses the opencode SDK directly, and distributes via `npx silica`.
+- `zod` for TaskSpec and Plan schemas (also exported as JSON Schema for Codex `--output-schema`).
+- `execa` for spawning harnesses, `tree-sitter` (WASM) for the repo map, `simple-git` for checkpoints.
+- **License: MIT** (chosen for the public repo).
+- Monorepo layout:
+
+```
+silica/
+  packages/
+    core/            # pipeline, schemas, ledger, budgets, escalation
+    adapters/        # pi, opencode, codex runners + contract tests
+    context/         # repo map, relevance ranking, context pack
+    cli/             # silica run|plan|exec|report|bench|doctor|init|undo
+    mcp/             # MCP server
+    integrations/    # pi extension, opencode plugin + agent files, codex AGENTS snippet
+  prompts/           # versioned role prompts (polish, plan, executability, execute, review)
+  bench/             # fixture repos + runner
+  docs/
+```
+
+Prompts are **versioned files**, not strings in code, so contributors can improve them through PRs that get checked against the bench.
+
+## 11. CLI surface
+
+```
+silica init                 # detect harnesses, test command, write .silica/config.yaml
+silica doctor               # check installed/authed harnesses and version compatibility
+silica run "<task>"         # full pipeline
+silica plan "<task>"        # stop after the plan (writes .silica/runs/<id>/plan.json)
+silica exec <plan.json>     # execute an existing (possibly hand-edited) plan
+silica report [run-id]      # token/cost ledger
+silica bench [--suite smoke]
+silica undo [run-id]
+silica mcp                  # start MCP server
+```
+
+## 12. Roadmap
+
+| Phase | Scope | Exit criterion |
+|---|---|---|
+| **0: Spike** (≈1 week) | Drive pi and opencode headless, parse JSON events and usage; confirm Codex flags. Hand-run 10 tasks: strong-plan + cheap-exec vs strong-only. | Evidence that the core bet holds (or doesn't) before building more |
+| **1: MVP** | CLI, config, polish → plan → sequential execute → verify → retry, branch and checkpoints, ledger. **One adapter (opencode or pi)**. | `silica run` completes 70%+ of the smoke suite |
+| **2: Robustness** | Triage, executability check, escalation ladder, final review, replanning, all 3 adapters, mixed-harness profiles | Bench table published in the README |
+| **3: Integrations** | MCP server, pi extension, opencode plugin and agents, Codex AGENTS snippet; docs site | Usable from inside each harness |
+| **4: Smarter** | Parallel independent steps in git worktrees, plan cache, router learning from the run history, cost-aware model picking | Better cost per pass than Phase 2 on the bench |
+
+## 13. Open questions
+
+1. Final name (check npm and GitHub availability).
+2. ~~MIT or Apache-2.0~~ Decided: MIT.
+3. Should the executability check be on by default, or only for `standard`/`hard`? Decide from bench data.
+4. Polish with the cheap model (current default) or with the planner? Measure the quality difference.
+5. How much freedom should executors get to touch files outside the plan's `files`? Proposed: allowed, but the change must be justified in the step summary and is flagged in review.
