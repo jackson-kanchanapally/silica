@@ -45,3 +45,10 @@ test("report renders summary, per-task rows and silica phases", () => {
   assert.match(md, /cheap only: pi:test\/cheap alone \| 1 \| 0\/1/);
   assert.match(md, /\| plan \| 1 \| 1\.1k \| \$0\.0050 \|/);
 });
+
+test("parseTestCounts reads both TAP and spec reporter summaries (Node 22 vs ≥ 23 defaults)", async () => {
+  const { parseTestCounts } = await import("../bench.js");
+  assert.deepEqual(parseTestCounts("ok 1 - a\n# tests 6\n# pass 5\n# fail 1\n"), { pass: 5, fail: 1 });
+  assert.deepEqual(parseTestCounts("✔ a (1ms)\nℹ tests 6\nℹ pass 6\nℹ fail 0\n"), { pass: 6, fail: 0 });
+  assert.deepEqual(parseTestCounts("no summary"), { pass: 0, fail: 0 });
+});

@@ -81,17 +81,24 @@ export function prepareWorkdir(task: BenchTask): string {
   return wd;
 }
 
+/** Pass/fail counts from `node --test` output: TAP ("# pass 5") or spec ("ℹ pass 5") summaries. */
+export function parseTestCounts(out: string): { pass: number; fail: number } {
+  const count = (k: string) => Number(new RegExp(`^(?:#|ℹ) ${k} (\\d+)`, "m").exec(out)?.[1] ?? 0);
+  return { pass: count("pass"), fail: count("fail") };
+}
+
 /** Copy the hidden tests in and run them (and then the whole suite). */
 export function evaluate(task: BenchTask, wd: string): { passed: number; total: number; ok: boolean; allOk: boolean } {
   const hiddenDir = join(task.dir, "hidden");
   const files = readdirSync(hiddenDir);
   mkdirSync(join(wd, "test"), { recursive: true });
   for (const f of files) cpSync(join(hiddenDir, f), join(wd, "test", f));
-  const hidden = sh(wd, process.execPath, ["--test", ...files.map((f) => join("test", f))]);
+  // Pin the TAP reporter: Node ≥ 23 defaults to the "spec" reporter even without a TTY, whose
+  // summary ("ℹ pass 5") the TAP regex below wouldn't match, scoring every run 0/0.
+  const hidden = sh(wd, process.execPath, ["--test", "--test-reporter=tap", ...files.map((f) => join("test", f))]);
   const out = (hidden.stdout ?? "") + (hidden.stderr ?? "");
-  const pass = Number(/^# pass (\d+)/m.exec(out)?.[1] ?? 0);
-  const fail = Number(/^# fail (\d+)/m.exec(out)?.[1] ?? 0);
-  const all = sh(wd, process.execPath, ["--test"]);
+  const { pass, fail } = parseTestCounts(out);
+  const all = sh(wd, process.execPath, ["--test", "--test-reporter=tap"]);
   return { passed: pass, total: pass + fail, ok: hidden.status === 0 && fail === 0 && pass > 0, allOk: all.status === 0 };
 }
 
