@@ -72,6 +72,7 @@ See the full ranking any time with `silica models`. To choose yourself, pass `--
 | `silica exec [run-id]` | …then execute the saved plan |
 | `silica report [run-id]` | Token and cost ledger per phase and model |
 | `silica bench` | Run the benchmark: Silica vs the strong model alone vs the cheap model alone, scored by hidden tests |
+| `silica skill install` | Add `/silica` (Antigravity) and `$silica` (Codex, incl. the VS Code extension) to your agent's chat ([how](docs/CODEX-AND-ANTIGRAVITY.md#5b-run-a-task-from-the-chat-silica-and-silica)) |
 | `silica undo [run-id] [--yes]` | Delete the run's branches and return to where you started (asks first; `--yes` for scripts) |
 
 Flags: `--planner`, `--executor`, `--mid` (escalation tier), `--yes`, `--no-review`, `--no-check`, `-C <dir>`, `-f <task-file>`.

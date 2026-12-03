@@ -402,6 +402,7 @@ Notes:
 | `silica report [run-id]` | Token and cost table for a run |
 | `silica undo [run-id] [--yes]` | Delete the run's branches and go back to where it started |
 | `silica bench [...]` | Compare Silica vs strong-only vs cheap-only on test tasks ([§12](#12-measuring-savings-with-silica-bench)) |
+| `silica skill install\|uninstall [--codex] [--antigravity] [--project]` | Add or remove the `silica` skill: `/silica` in Antigravity, `$silica` in Codex ([details](CODEX-AND-ANTIGRAVITY.md#5b-run-a-task-from-the-chat-silica-and-silica)) |
 
 | Flag | Applies to | Meaning |
 |---|---|---|
@@ -411,6 +412,8 @@ Notes:
 | `--no-check` | run, plan | skip the executability check |
 | `-f, --file PATH` | run, plan | read the task from a file |
 | `-C, --cwd DIR` | all | run as if started in `DIR` |
+| `--brief` | run, plan, exec | compact plan/result output instead of the progress log (what the chat skill uses) |
+| `-f -` | run, plan | read the task from stdin |
 
 ---
 

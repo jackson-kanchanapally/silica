@@ -81,6 +81,19 @@ export function diffSince(cwd: string, base: string | undefined, maxChars: numbe
   return d.length > maxChars ? d.slice(0, maxChars) + `\n… (diff truncated, ${d.length - maxChars} more chars)` : d;
 }
 
+/** `git diff --stat` of the working tree (incl. new files) against a base commit; "" if unavailable. */
+export function diffStat(cwd: string, base: string | undefined): string {
+  if (!base) return "";
+  try {
+    git(cwd, ["add", "-A", "--intent-to-add", "--", ".", EXCLUDE]);
+  } catch {}
+  try {
+    return git(cwd, ["diff", "--stat", base, "--", ".", EXCLUDE]);
+  } catch {
+    return "";
+  }
+}
+
 export function uncommittedDiff(cwd: string, maxChars: number): string {
   return diffSince(cwd, "HEAD", maxChars);
 }
