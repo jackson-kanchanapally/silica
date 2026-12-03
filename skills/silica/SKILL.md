@@ -7,18 +7,21 @@ description: Hand a coding task to Silica, which has a strong model plan it and 
 
 # Silica
 
-The user's text after `/silica` (or `$silica`) is the **task**. If there is no text, ask what they want built, then continue.
+The user's text after `/silica` (or `$silica`) is the **task**. Drop the `/silica` or `$silica` word itself; pass everything after it verbatim. If there is no text, ask what they want built, then continue.
 
 ## Rules
 
 - **Don't do the task yourself.** Don't read, write or edit the project's code for it. Silica does the work; your job is to run it, relay its plan and results, and ask the user when a decision is needed. This is what saves tokens.
-- **Run `silica` outside the sandbox.** Silica calls model APIs (network) and creates a git branch (writes to `.git`), which a sandbox blocks. Request escalated permissions / to run outside the sandbox for every `silica` command, with the justification: "Silica calls model APIs and creates a git branch in this repository."
+- **Run `silica` outside the sandbox.** Silica calls model APIs (network) and creates a git branch (writes to `.git`), which a sandbox blocks. Request escalated permissions / to run outside the sandbox for every `silica` command except `silica --version`, with the justification: "Silica calls model APIs and creates a git branch in this repository."
+- **Never run `silica plan` or `silica exec` inside the sandbox.** If you can't get permission to run outside it (the user declined, or your settings don't allow it), stop. Tell the user to approve running Silica outside the sandbox, or to run the same command in a terminal, and show them that command.
 - Run commands from the project root. Always pass `--brief`. Add no other flags unless the user asks.
 - Silica runs take minutes. Use a long command timeout (30 minutes) and let them finish.
 
 ## Steps
 
-1. **Check Silica is available:** `silica --version`. If the command isn't found, tell the user to install Silica (https://github.com/jackson-kanchanapally/silica, `npm link` after building) and stop.
+1. **Check Silica is available:** `silica --version`.
+   - If it isn't found, try through the user's interactive shell, which loads tools installed via nvm and similar: `"$SHELL" -ic 'silica --version'`. If that works, run **every** later `silica` command the same way, keeping any heredoc outside the quotes, e.g. `"$SHELL" -ic 'silica plan --brief -f -' <<'SILICA_TASK'`.
+   - If neither works, tell the user to install Silica (https://github.com/jackson-kanchanapally/silica, `npm link` after building) and stop.
 
 2. **Check the working tree:** `git status --porcelain`. If anything is listed, tell the user Silica needs a clean working tree (it works on its own branch) and ask whether to commit their changes first. Don't commit without a yes.
 

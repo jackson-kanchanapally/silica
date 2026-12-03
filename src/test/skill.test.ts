@@ -135,4 +135,17 @@ describe("--brief output", () => {
     assert.match(bad, /failure details: \/r\/failure-s1\.json/);
     assert.match(bad, /retry after fixing: silica exec R2 --yes --brief/);
   });
+
+  test("a failed PLAN doesn't suggest executing a plan that was never saved", () => {
+    const out = formatBriefResult({ meta: { id: "R3", status: "failed" }, ok: false, error: "EPERM", records: [], plannerSpec: "x", verify: [], stage: "plan" });
+    assert.match(out, /retry after fixing: run the same request again/);
+    assert.doesNotMatch(out, /silica exec/);
+  });
+
+  test("the skill strips the invocation word and never runs silica inside the sandbox", () => {
+    const text = readFileSync(SKILL_SOURCE, "utf8");
+    assert.match(text, /Drop the `\/silica` or `\$silica` word itself/);
+    assert.match(text, /Never run `silica plan` or `silica exec` inside the sandbox/);
+    assert.match(text, /"\$SHELL" -ic 'silica --version'/);
+  });
 });

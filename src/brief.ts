@@ -49,6 +49,8 @@ export interface BriefResult {
   diffStat?: string;   // `git diff --stat` of the run's branch against where it started
   verify: string[];    // the commands that verified the result
   failures?: string[]; // failure-<step>.json files, if any
+  /** Which command produced this: a failed `plan` has no plan to execute, so it can't suggest `exec`. */
+  stage?: "plan" | "exec";
 }
 
 export function formatBriefResult(r: BriefResult): string {
@@ -67,6 +69,10 @@ export function formatBriefResult(r: BriefResult): string {
     if (r.meta.baseBranch) lines.push(`keep: git checkout ${r.meta.baseBranch} && git merge ${r.meta.branch}`);
     lines.push(`discard: silica undo ${r.meta.id} --yes`);
   }
-  if (!r.ok) lines.push(`retry after fixing: silica exec ${r.meta.id} --yes --brief`);
+  if (!r.ok) {
+    lines.push(r.stage === "plan"
+      ? "retry after fixing: run the same request again (no plan was saved)"
+      : `retry after fixing: silica exec ${r.meta.id} --yes --brief`);
+  }
   return lines.join("\n");
 }

@@ -211,6 +211,7 @@ async function guard(p: Pipeline, fn: () => Promise<boolean>, planOnly = false) 
       meta: p.meta, ok, error, records: p.ledger.records, plannerSpec: p.meta.planner,
       diffStat: p.meta.branch ? git.diffStat(p.cwd, p.meta.base) : "",
       verify: p.verifyCommands, failures: failures.map((f) => join(p.runDir, f)),
+      stage: planOnly ? "plan" : "exec",
     }));
     return;
   }
