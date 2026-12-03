@@ -1,11 +1,12 @@
 import type { z } from "zod";
 import { adapters, runAdapter } from "./adapters/index.js";
-import { formatSpec, reviewerOf, type Config } from "./config.js";
-import { buildContextPack, detectVerify, isGitRepo, listFiles, readFilesBlock } from "./context.js";
+import { capThinking, formatSpec, reviewerOf, type Config } from "./config.js";
+import { buildContextPack, compactFileList, detectVerify, isGitRepo, listFiles, readFilesBlock } from "./context.js";
 import * as git from "./git.js";
 import { parseWith } from "./json.js";
 import { formatReport, Ledger } from "./ledger.js";
 import { render } from "./prompts.js";
+import { compactJson, fence, renderPlan, renderSpec, renderStep } from "./render.js";
 import { readJson, slugify, writeJson, type RunMeta } from "./runs.js";
 import {
   CheckAnswers, CheckReply, Plan, PlannerReply, ReviewReply, Step, TaskSpec,
@@ -19,6 +20,8 @@ export class BudgetExceeded extends Error {}
 export class HarnessError extends Error {}
 /** Quota/auth/model errors: retrying or escalating to the same model is pointless. */
 export class FatalHarnessError extends Error {}
+
+const POLISH_FILE_LIST_CHARS = 6000;
 
 type CallReq = Omit<RunRequest, "spec" | "cwd" | "timeoutMs"> & { timeoutMs?: number };
 
@@ -50,6 +53,8 @@ export class Pipeline {
       adapter,
       {
         ...req,
+        // Tool-less calls never need skills, prompt templates, MCP or context files: don't pay to send them.
+        lean: req.lean ?? req.tools === "none",
         spec,
         cwd: this.cwd,
         timeoutMs: req.timeoutMs ?? this.cfg.budgets.planner_timeout_min * 60_000,
@@ -91,13 +96,18 @@ export class Pipeline {
       return parseWith(schema, res.finalText);
     } catch (e) {
       log.warn(`invalid JSON from ${role}, repairing with executor: ${(e as Error).message.slice(0, 160)}`);
-      const fixed = await this.call("executor", phase, this.cfg.executor, {
+      const fixed = await this.call("executor", phase, this.helperSpec(), {
         prompt: render("repair-json", { error: (e as Error).message, shape, text: res.finalText }),
         tools: "none",
         lean: true,
       });
       return parseWith(schema, fixed.finalText);
     }
+  }
+
+  /** Executor model for small structured calls (polish, check, JSON repair), with thinking capped. */
+  private helperSpec(): ModelSpec {
+    return capThinking(this.cfg.executor, this.cfg.policy.helper_thinking);
   }
 
   private plannerRole(): string {
@@ -111,7 +121,7 @@ export class Pipeline {
       log.dim(`context pack: ~${pack.tokens} tokens, ${pack.files.length} files in full`);
       this.sharedCtx = render("shared-context", {
         context: pack.text,
-        spec: JSON.stringify(spec, null, 2),
+        spec: renderSpec(spec),
         verify: this.defaultVerify.join("\n") || "(none detected)",
       });
     }
@@ -122,8 +132,9 @@ export class Pipeline {
 
   async polish(request: string, allowQuestions: boolean): Promise<TaskSpec> {
     log.phase("Polishing request");
-    const files = listFiles(this.cwd).slice(0, 300).join("\n") || "(empty project)";
-    const spec = await this.callJson(TaskSpec, "executor", "polish", this.cfg.executor, {
+    // Grouped by directory: covers far more of the repo than one path per line, in fewer tokens.
+    const files = compactFileList(listFiles(this.cwd), POLISH_FILE_LIST_CHARS) || "(empty project)";
+    const spec = await this.callJson(TaskSpec, "executor", "polish", this.helperSpec(), {
       prompt: render("polish", { files, request }),
       tools: "none",
       lean: true,
@@ -177,7 +188,9 @@ export class Pipeline {
         if ("need_files" in reply) throw new Error("Planner asked for files twice; aborting.");
       }
       plan = normalizePlan(reply);
-      const simple = plan.steps.length === 1 && plan.steps[0]!.difficulty === "low";
+      // A short plan of easy steps rarely leaves real questions, and the answer round costs a planner call
+      // that re-reads the whole context pack.
+      const simple = plan.steps.length <= 2 && plan.steps.every((s) => s.difficulty === "low");
       if (this.cfg.policy.executability_check && !simple) plan = await this.executabilityCheck(spec, plan);
     }
     writeJson(this.runDir, "plan.json", plan);
@@ -186,30 +199,29 @@ export class Pipeline {
 
   private async executabilityCheck(spec: TaskSpec, plan: Plan): Promise<Plan> {
     log.phase("Executability check (executor reviews the plan)");
-    const check = await this.callJson(CheckReply, "executor", "check", this.cfg.executor, {
-      prompt: render("check", { spec: JSON.stringify(spec, null, 2), plan: JSON.stringify(plan, null, 2) }),
+    const check = await this.callJson(CheckReply, "executor", "check", this.helperSpec(), {
+      prompt: render("check", { spec: renderSpec(spec), plan: renderPlan(plan) }),
       tools: "none",
       lean: true,
     }, '{"questions": [{"step": string, "question": string}]}');
-    if (!check.questions.length) {
+    const questions = check.questions.filter((q) => q.question.trim()).slice(0, MAX_CHECK_QUESTIONS);
+    if (!questions.length) {
       log.ok("no questions; plan is clear to the executor");
       return plan;
     }
-    for (const q of check.questions) log.info(`${q.step}: ${q.question}`);
-    const ans = await this.callJson(CheckAnswers, "planner", "check", this.cfg.planner, {
+    for (const q of questions) log.info(`${q.step}: ${q.question}`);
+    // Answering questions about a plan it just wrote needs little reasoning: cap thinking (billed as output).
+    const answerer = capThinking(this.cfg.planner, this.cfg.policy.answer_thinking);
+    const ans = await this.callJson(CheckAnswers, "planner", "check", answerer, {
       systemAppend: this.plannerRole(),
       prompt: render("answer", {
         shared: this.shared(spec),
-        plan: JSON.stringify(plan, null, 2),
-        questions: JSON.stringify(check.questions, null, 2),
+        plan: renderPlan(plan),
+        questions: questions.map((q, i) => `${i + 1}. [${q.step}] ${q.question}`).join("\n"),
       }),
       tools: "none",
     }, '{"answers": [{"step": string, "answer": string}]}');
-    for (const a of ans.answers) {
-      const s = plan.steps.find((x) => x.id === a.step) ?? plan.steps[0]!;
-      const q = check.questions.find((x) => x.step === a.step)?.question;
-      s.notes.push(q ? `Q: ${q}\nA: ${a.answer}` : a.answer);
-    }
+    attachAnswers(plan, questions, ans.answers);
     log.ok(`planner answered ${ans.answers.length} question(s); answers attached to steps`);
     return plan;
   }
@@ -306,7 +318,7 @@ export class Pipeline {
     const reviewer = reviewerOf(this.cfg);
     const r = await this.callJson(ReviewReply, "reviewer", "review", reviewer, {
       prompt: render("review", {
-        spec: JSON.stringify(spec, null, 2),
+        spec: renderSpec(spec),
         verify: cmds.length ? `PASSED: ${cmds.join(" && ")}` : "no verify commands configured",
         diff,
       }),
@@ -342,7 +354,7 @@ export class Pipeline {
             systemAppend: this.plannerRole(),
             prompt: render("amend", {
               shared: this.shared(spec),
-              step: JSON.stringify(current, null, 2),
+              step: compactJson(current),
               failure,
               diff: this.gitOn ? git.uncommittedDiff(this.cwd, 30_000) || "(none)" : "(not a git repo)",
             }),
@@ -358,7 +370,7 @@ export class Pipeline {
       }
 
       const retry = failure
-        ? "\n# PREVIOUS ATTEMPT FAILED\nThe working tree still contains the previous attempt's changes. Fix forward.\n```\n" + failure + "\n```"
+        ? "\n# PREVIOUS ATTEMPT FAILED\nThe working tree still contains the previous attempt's changes. Fix forward.\n" + fence(failure)
         : "";
       let res: RunResult;
       try {
@@ -367,7 +379,7 @@ export class Pipeline {
           prompt: render("execute", {
             goal: spec.goal,
             done: done.length ? done.map((d) => "- " + d).join("\n") : "(none)",
-            step: JSON.stringify(current, null, 2),
+            step: renderStep(current, "##", true),
             retry,
           }),
           tools: "edit",
@@ -404,10 +416,16 @@ export class Pipeline {
       if (!v.ok) {
         failure = formatFailures(v.failures);
         log.warn(`verify failed: ${v.failures.map((f) => f.cmd).join(", ")}`);
+        if (v.failures.every((f) => f.code === 127 || f.code === -1)) {
+          // The verify command itself is missing or refused: another executor attempt can't fix that,
+          // so skip straight to the rung where the planner rewrites the step (and its verify commands).
+          while (i + 1 < ladder.length && !ladder[i + 1]!.amend) i++;
+        }
         continue;
       }
       if (v.ran.length) log.ok(`verified: ${v.ran.join(" && ")}`);
-      const summary = status.text || current.title;
+      // Summaries are re-sent to every later step: keep them to one line.
+      const summary = (status.text || current.title).split("\n")[0]!.slice(0, 200);
       log.ok(summary);
       done.push(`${step.id} ${current.title}: ${summary}`);
       if (this.gitOn && cfg.policy.checkpoint_commits && this.meta.branch) {
@@ -445,6 +463,24 @@ export class Pipeline {
   }
 }
 
+/** Each answered question costs a planner call's output tokens and lands in an executor prompt. */
+const MAX_CHECK_QUESTIONS = 5;
+
+/** Attach answers to their steps, pairing the n-th answer for a step with the n-th question asked about it. */
+export function attachAnswers(
+  plan: Plan,
+  questions: Array<{ step: string; question: string }>,
+  answers: Array<{ step: string; answer: string }>,
+): void {
+  const pending = new Map<string, string[]>();
+  for (const q of questions) pending.set(q.step, [...(pending.get(q.step) ?? []), q.question]);
+  for (const a of answers) {
+    const s = plan.steps.find((x) => x.id === a.step) ?? plan.steps[0]!;
+    const q = pending.get(a.step)?.shift();
+    s.notes.push(q ? `Q: ${q} A: ${a.answer}` : a.answer);
+  }
+}
+
 export function parseStatus(text: string): { kind: "done" | "blocked" | "unknown"; text: string } {
   const lines = text.trim().split("\n").reverse();
   for (const l of lines) {
@@ -455,19 +491,14 @@ export function parseStatus(text: string): { kind: "done" | "blocked" | "unknown
 }
 
 export function trivialPlan(spec: TaskSpec, verify: string[]): Plan {
-  const parts = [
-    spec.goal,
-    spec.context && `Context: ${spec.context}`,
-    spec.requirements.length && "Requirements:\n" + spec.requirements.map((r) => "- " + r).join("\n"),
-    spec.assumptions.length && "Assumptions:\n" + spec.assumptions.map((r) => "- " + r).join("\n"),
-    spec.clarifications.length && "Clarifications:\n" + spec.clarifications.map((c) => `- ${c.q} → ${c.a}`).join("\n"),
-  ].filter(Boolean);
+  // Non-goals and acceptance have their own step fields; the rest of the spec is the instruction.
+  const instructions = renderSpec({ ...spec, non_goals: [], acceptance: [] }).replace(/^Goal: /, "");
   return Plan.parse({
     summary: spec.goal,
     steps: [{
       id: "s1",
       title: spec.goal.slice(0, 80),
-      instructions: parts.join("\n\n"),
+      instructions,
       constraints: spec.non_goals.map((n) => `Do not: ${n}`),
       acceptance: spec.acceptance,
       verify,

@@ -7,7 +7,8 @@ Your plan is the only thing that model gets, so make it executable without guess
 - "guidance": for anything non-obvious (tricky logic, an API the model may not know, an exact signature), give a short code skeleton or snippet. The weaker the executor, the more guidance it needs.
 - "constraints": what NOT to do (scope creep, touching unrelated files, new dependencies, changing public APIs).
 - "acceptance": observable conditions for this step.
-- "verify": shell commands that exit non-zero if the step is wrong (build, typecheck, a targeted test). Use the project's real tooling. Use [] if there is genuinely nothing cheap to run. Never put destructive, network or git push commands here.
+- "verify": shell commands that exit non-zero if the step is wrong (build, typecheck, a targeted test). Use the project's real tooling. Leave it out if there is genuinely nothing cheap to run. Never put destructive, network or git push commands here.
 - "difficulty": "high" only for steps that need real reasoning; these go to a stronger model.
 - Prefer few, solid steps over many tiny ones. Tests usually belong in the same step as the code they test, or right after it.
 - Do not plan work outside the task spec.
+- Be complete but terse: no restating the spec, no filler. Every word of a step is re-sent on each of the executor's turns.

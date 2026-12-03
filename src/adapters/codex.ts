@@ -12,6 +12,9 @@ const EFFORT: Record<Thinking, string> = {
   high: "high", xhigh: "xhigh", max: "xhigh",
 };
 
+export const NO_TOOLS_NOTE =
+  "Answer directly from the information in this prompt. Do not run commands or open files: everything you need is included.";
+
 export const codexAdapter: Adapter = {
   id: "codex",
   binary: "codex",
@@ -21,7 +24,10 @@ export const codexAdapter: Adapter = {
     const args = ["exec", "--json", "--skip-git-repo-check", "--model", model, "-C", req.cwd];
     if (req.spec.thinking) args.push("-c", `model_reasoning_effort="${EFFORT[req.spec.thinking]}"`);
     args.push("--sandbox", req.tools === "none" ? "read-only" : "workspace-write");
-    const prompt = req.systemAppend ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt;
+    // codex exec has no "no tools" switch: a read-only sandbox still lets the model explore the repo,
+    // and at planner prices. Tell it everything it needs is already in the prompt.
+    const noTools = req.tools === "none" ? NO_TOOLS_NOTE + "\n\n" : "";
+    const prompt = noTools + (req.systemAppend ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt);
     args.push("--", prompt);
     return { cmd: "codex", args };
   },

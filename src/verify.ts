@@ -27,9 +27,35 @@ export function isDangerous(cmd: string): boolean {
   return DANGEROUS.some((re) => re.test(cmd));
 }
 
+// eslint-disable-next-line no-control-regex
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)/g;
+/** Lines that report success; in a failure log they only push the real errors out of the tail. */
+const PASSING = /^\s*(✓|✔|√|PASS\b|ok \d+\b|# (pass|skip|todo)\b|\[\s*(OK|PASSED)\s*\])|\bPASSED\s*(\[\s*\d+%\])?\s*$/;
+
+/**
+ * Normalize tool output before a model sees it: strip ANSI color codes, carriage-return progress
+ * redraws and passing-test lines, and collapse runs of identical lines. All of it is pure token cost.
+ */
+export function cleanOutput(out: string): string {
+  const lines = out
+    .replace(ANSI, "")
+    .split("\n")
+    .map((l) => (l.includes("\r") ? l.slice(l.trimEnd().lastIndexOf("\r") + 1) : l).trimEnd())
+    .filter((l) => !PASSING.test(l));
+  const res: string[] = [];
+  for (let i = 0; i < lines.length; ) {
+    let j = i + 1;
+    while (j < lines.length && lines[j] === lines[i]) j++;
+    res.push(j - i > 2 ? `${lines[i]}  [×${j - i}]` : lines[i]!);
+    if (j - i === 2) res.push(lines[i]!);
+    i = j;
+  }
+  return res.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
 /** Keep what helps a model fix the failure: error-ish lines plus the tail. */
 export function trimOutput(out: string, tailLines = 60, maxChars = 6000): string {
-  const lines = out.split("\n");
+  const lines = cleanOutput(out).split("\n");
   const tail = lines.slice(-tailLines);
   const head = lines
     .slice(0, -tailLines)
@@ -42,7 +68,7 @@ export function trimOutput(out: string, tailLines = 60, maxChars = 6000): string
 
 function runOne(cmd: string, cwd: string, timeoutMs: number): Promise<{ code: number; output: string }> {
   return new Promise((resolve) => {
-    const child = spawn(cmd, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CI: "1" } });
+    const child = spawn(cmd, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CI: "1", NO_COLOR: "1", FORCE_COLOR: "0" } });
     let out = "";
     const cap = (b: Buffer) => {
       out += b.toString();

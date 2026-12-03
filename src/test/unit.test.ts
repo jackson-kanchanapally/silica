@@ -10,7 +10,16 @@ import { normalizePlan, parseStatus, trivialPlan } from "../pipeline.js";
 import { render } from "../prompts.js";
 import { Plan, TaskSpec } from "../schemas.js";
 import type { RunEvent } from "../types.js";
-import { isDangerous, trimOutput } from "../verify.js";
+import { cleanOutput, isDangerous, trimOutput } from "../verify.js";
+import { buildContextPack, compactFileList } from "../context.js";
+import { truncateDiff } from "../git.js";
+import { compactJson, fence, renderPlan, renderSpec, renderStep } from "../render.js";
+import { attachAnswers } from "../pipeline.js";
+import { Step } from "../schemas.js";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const feed = (a: Adapter, lines: unknown[]) => {
   const state: ParseState = { texts: [], textsSinceLastTool: [] };
@@ -135,4 +144,147 @@ test("verify safety + trimming", () => {
 test("render does not re-expand substituted values", () => {
   const s = render("execute", { goal: "{{step}}", done: "-", step: "S", retry: "" });
   assert.match(s, /\{\{step\}\}/);
+});
+
+// ───────────────────────────── token-saving behaviour ─────────────────────────────
+
+const sampleStep = () => Step.parse({
+  id: "s1",
+  title: "Add helper",
+  files: { modify: ["src/a.ts"] },
+  instructions: "Add helper().",
+  guidance: 'export function helper(): string {\n  return "x";\n}',
+  verify: ["npm test"],
+});
+
+test("renderStep: compact markdown, unescaped guidance, no empty fields or bookkeeping", () => {
+  const md = renderStep(sampleStep(), "##", true);
+  assert.match(md, /^## s1: Add helper/);
+  assert.match(md, /return "x";/); // not \"x\"
+  assert.match(md, /Files: modify src\/a\.ts/);
+  assert.ok(!/create|read |Constraints|Clarifications|depends|difficulty|\[\]/i.test(md));
+  assert.ok(md.length < JSON.stringify(sampleStep(), null, 2).length * 0.7);
+});
+
+test("fence survives embedded code fences", () => {
+  const f = fence("before\n```js\nx\n```\nafter");
+  assert.ok(f.startsWith("````\n") && f.endsWith("\n````"));
+});
+
+test("renderSpec drops routing/retrieval metadata", () => {
+  const s = renderSpec(TaskSpec.parse({ goal: "G", keywords: ["kw"], route: "hard", route_reason: "because", requirements: ["r1"] }));
+  assert.equal(s, "Goal: G\nRequirements:\n- r1");
+});
+
+test("renderPlan lists every step", () => {
+  const plan = Plan.parse({ summary: "S", steps: [sampleStep(), { ...sampleStep(), id: "s2", depends_on: ["s1"], difficulty: "high" }] });
+  const md = renderPlan(plan);
+  assert.match(md, /### s1: Add helper[\s\S]*### s2: Add helper\nFiles: modify src\/a\.ts\nAfter: s1\nDifficulty: high/);
+});
+
+test("compactJson drops empties and round-trips through the schema", () => {
+  const s = sampleStep();
+  const c = compactJson(s);
+  assert.ok(!c.includes("[]") && !c.includes('""') && !c.includes("\n  "));
+  assert.deepEqual(Step.parse(JSON.parse(c)), s);
+});
+
+test("attachAnswers pairs several questions on one step in order", () => {
+  const plan = Plan.parse({ summary: "S", steps: [sampleStep()] });
+  attachAnswers(plan, [{ step: "s1", question: "Q1?" }, { step: "s1", question: "Q2?" }], [
+    { step: "s1", answer: "A1" }, { step: "s1", answer: "A2" },
+  ]);
+  assert.deepEqual(plan.steps[0]!.notes, ["Q: Q1? A: A1", "Q: Q2? A: A2"]);
+});
+
+test("compactFileList groups by directory and collapses over budget", () => {
+  const files = ["README.md", "src/a.ts", "src/b.ts", "src/lib/c.ts", ...Array.from({ length: 200 }, (_, i) => `gen/file${i}.ts`)];
+  const full = compactFileList(files, 100_000);
+  assert.match(full, /^\.\/: README\.md\nsrc\/: a\.ts b\.ts\nsrc\/lib\/: c\.ts\ngen\/: file0\.ts/);
+  assert.match(full, /…\(\+140\)/); // per-directory cap
+  const small = compactFileList(files, 60);
+  assert.ok(small.length < 120);
+  assert.match(small, /more directories|\(200 files\)/);
+});
+
+test("context pack: skips lockfiles and large half-relevant files, keeps core files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "silica-ctx-"));
+  mkdirSync(join(dir, "src"));
+  writeFileSync(join(dir, "src/ratelimit.ts"), "export function rateLimit() {\n  // ratelimit window\n}\n");
+  writeFileSync(join(dir, "src/server.ts"), "import { rateLimit } from './ratelimit';\nexport function start() {}\n");
+  // Large file that mentions the keyword once: should get an outline, not its full body.
+  writeFileSync(join(dir, "src/big.ts"), "export function other() {}\n// ratelimit\n" + "const filler = 1;\n".repeat(3000));
+  writeFileSync(join(dir, "package-lock.json"), JSON.stringify({ ratelimit: "ratelimit ".repeat(500) }));
+  const pack = buildContextPack(dir, ["ratelimit", "rateLimit"], 20000);
+  assert.ok(pack.files.includes("src/ratelimit.ts"));
+  assert.ok(!pack.files.includes("package-lock.json"));
+  assert.ok(!pack.files.includes("src/big.ts"));
+  assert.match(pack.text, /src\/big\.ts\n    export function other/); // outline instead
+  assert.ok(!pack.text.includes("const filler = 1;"));
+  assert.ok(pack.tokens < 2000);
+});
+
+test("cleanOutput strips ANSI, progress redraws, passing tests and repeats", () => {
+  const raw = [
+    "\x1b[32m✓ adds numbers\x1b[39m",
+    "ok 1 - parses",
+    "Downloading 10%\rDownloading 100%",
+    "warn x", "warn x", "warn x", "warn x",
+    "\x1b[31m✗ subtracts\x1b[39m",
+    "AssertionError: expected 1 to equal 2",
+  ].join("\n");
+  assert.equal(cleanOutput(raw), "Downloading 100%\nwarn x  [×4]\n✗ subtracts\nAssertionError: expected 1 to equal 2");
+});
+
+test("truncateDiff cuts at a file boundary and names what was dropped", () => {
+  const file = (n: string) => `diff --git a/${n} b/${n}\n--- a/${n}\n+++ b/${n}\n@@ -1 +1 @@\n-${"a".repeat(80)}\n+${"b".repeat(80)}\n`;
+  const d = file("one.ts") + file("two.ts") + file("three.ts");
+  const t = truncateDiff(d, file("one.ts").length + 40);
+  assert.match(t, /^diff --git a\/one\.ts[\s\S]*\+b+\n… \(diff truncated/);
+  assert.match(t, /not shown: two\.ts, three\.ts/);
+});
+
+test("tool-less calls: pi skips context files, codex is told not to explore", () => {
+  const base = { prompt: "P", cwd: ".", timeoutMs: 1 } as const;
+  const none = piAdapter.build({ ...base, spec: { harness: "pi", model: "a/b" }, tools: "none" }).args;
+  const edit = piAdapter.build({ ...base, spec: { harness: "pi", model: "a/b" }, tools: "edit" }).args;
+  assert.ok(none.includes("--no-context-files") && !edit.includes("--no-context-files"));
+  const cx = codexAdapter.build({ ...base, spec: { harness: "codex", model: "gpt" }, tools: "none" }).args.at(-1)!;
+  assert.match(cx, /^Answer directly from the information in this prompt/);
+  assert.equal(codexAdapter.build({ ...base, spec: { harness: "codex", model: "gpt" }, tools: "edit" }).args.at(-1), "P");
+});
+
+test("diffSince leaves lockfiles out of the model-facing diff", async () => {
+  const { diffSince } = await import("../git.js");
+  const dir = mkdtempSync(join(tmpdir(), "silica-git-"));
+  const g = (...a: string[]) => execFileSync("git", a, { cwd: dir, stdio: "pipe" });
+  g("init", "-q");
+  writeFileSync(join(dir, "a.ts"), "1\n");
+  writeFileSync(join(dir, "package-lock.json"), "{}\n");
+  g("add", "-A");
+  g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init");
+  const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+  writeFileSync(join(dir, "a.ts"), "2\n");
+  writeFileSync(join(dir, "package-lock.json"), JSON.stringify({ huge: "x".repeat(5000) }) + "\n");
+  const d = diffSince(dir, base, 100_000);
+  assert.match(d, /\+2/);
+  assert.ok(!d.includes("xxxx"));
+  assert.match(d, /diff omitted: package-lock\.json/);
+});
+
+test("capThinking caps but never raises, and honours inherit", async () => {
+  const { capThinking } = await import("../config.js");
+  assert.equal(capThinking({ harness: "pi", model: "a/b", thinking: "high" }, "low").thinking, "low");
+  assert.equal(capThinking({ harness: "pi", model: "a/b", thinking: "minimal" }, "low").thinking, "minimal");
+  assert.equal(capThinking({ harness: "pi", model: "a/b" }, "off").thinking, "off");
+  assert.equal(capThinking({ harness: "pi", model: "a/b", thinking: "max" }, "inherit").thinking, "max");
+});
+
+test("config: thinking policies default to off/low and accept inherit", async () => {
+  const { ConfigSchema } = await import("../config.js");
+  const d = ConfigSchema.parse({ planner: "pi:a/b:high", executor: "pi:a/c" });
+  assert.equal(d.policy.helper_thinking, "off");
+  assert.equal(d.policy.answer_thinking, "low");
+  const i = ConfigSchema.parse({ planner: "pi:a/b", executor: "pi:a/c", policy: { helper_thinking: "inherit" } });
+  assert.equal(i.policy.helper_thinking, "inherit");
 });

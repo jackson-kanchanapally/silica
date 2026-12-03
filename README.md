@@ -21,6 +21,7 @@ your prompt ─▶ polish (cheap) ─▶ plan (strong, high thinking) ─▶ exe
 | Small model says "done" but it's wrong | Your real test, build and typecheck commands run after every step |
 | Small model gets stuck | Per-step tool-call and time budgets, then the **escalation ladder**: retry → mid-tier model → planner rewrites the step → planner does it itself |
 | Context bloat | A fresh session per step with only that step's context, a lean tool surface (no MCP or skills), and a stable prompt prefix so provider caching hits |
+| Planner reads too much | A relevance-gated context pack: only clearly relevant files in full, outlines for the rest, no lockfiles; compact Markdown instead of pretty-printed JSON in every prompt; cleaned test output and diffs ([details](docs/DESIGN.md#5-token-saving-techniques-summary)) |
 | Unsafe edits | Works on a `silica/…` branch with a checkpoint commit per step; `silica undo` discards everything |
 
 ## Install
@@ -79,7 +80,9 @@ budgets:
   task_max_cost_usd: 5         # hard stop
 policy:
   approve_plan: true
-  executability_check: true
+  executability_check: true    # skipped anyway for plans of ≤2 low-difficulty steps
+  helper_thinking: off         # thinking for polish / check / JSON repair (reasoning is billed as output); "inherit" to keep
+  answer_thinking: low         # cap on planner thinking when it answers the executor's questions
   final_review: auto           # auto (skip for trivial) | always | never
   executor_retries: 2
   lean_executor: true          # disable MCP/skills/plugins for the executor
@@ -89,7 +92,10 @@ policy:
 verify: ["npm test"]           # auto-detected by `silica init`
 prices:                        # optional, USD per 1M tokens, for harnesses that don't report cost (codex)
   gpt-5.5: { input: 1.25, output: 10, cacheRead: 0.125 }
+  ergo:    { input: 1, output: 3, cacheRead: 0.03 }   # Amazon Ergo (Bedrock); cached input is 97% off
 ```
+
+Cached input is far cheaper than fresh input on most providers (Amazon Ergo: 3% of the input price), so Silica keeps every planner prompt's long prefix (role, context pack, spec) byte-identical across plan, answer and amend calls.
 
 `~/.config/silica/config.yaml` provides user-wide defaults; the project file overrides it.
 

@@ -7,9 +7,14 @@ const IGNORE_DIRS = new Set([
   "__pycache__", ".silica", ".cache", "coverage", ".turbo", ".idea", ".vscode",
 ]);
 const BINARY_EXT = /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|tgz|woff2?|ttf|eot|mp[34]|mov|wasm|so|dylib|dll|exe|bin|lock|sqlite|db)$/i;
+/** Text files that are large, generated and almost never worth model tokens (lockfiles, minified bundles, maps, snapshots). */
+const NOISE_FILE =
+  /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|poetry\.lock|uv\.lock|Pipfile\.lock|composer\.lock|Gemfile\.lock|flake\.lock)$|\.(min\.(js|css)|map|svg|snap)$/i;
 const MAX_FILE_BYTES = 200_000;
 
 export const approxTokens = (s: string) => Math.ceil(s.length / 4);
+
+export const isNoiseFile = (f: string) => NOISE_FILE.test(f);
 
 export function isGitRepo(cwd: string): boolean {
   try {
@@ -36,11 +41,11 @@ export function listFiles(cwd: string, limit = 5000): string[] {
       if (files.length >= limit) return;
       if (ent.isDirectory()) {
         if (!IGNORE_DIRS.has(ent.name) && !ent.name.startsWith(".")) walk(join(dir, ent.name));
-      } else if (ent.isFile()) files.push(relative(cwd, join(dir, ent.name)));
+      } else if (ent.isFile()) files.push(relative(cwd, join(dir, ent.name)).split("\\").join("/"));
     }
   };
   walk(cwd);
-  return files;
+  return files.sort();
 }
 
 function readText(cwd: string, file: string): string | undefined {
@@ -54,6 +59,11 @@ function readText(cwd: string, file: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Trailing whitespace and runs of blank lines carry no meaning for the model but cost tokens. */
+export function compactText(s: string): string {
+  return s.replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export function detectVerify(cwd: string): string[] {
@@ -79,10 +89,14 @@ export function detectVerify(cwd: string): string[] {
 const OUTLINE_RE =
   /^\s*(export\s+|pub(\(crate\))?\s+|async\s+)*(function|class|interface|type|enum|def|fn|func|struct|trait|impl|const\s+\w+\s*=\s*(async\s*)?\(|module)\b/;
 
-function outline(text: string, maxLines = 25): string[] {
+const isProse = (f: string) => /\.(md|mdx|markdown|rst|txt|adoc)$/i.test(f);
+
+/** Declarations for code; section headings for prose docs. */
+function outline(text: string, file = "", maxLines = 25): string[] {
+  const re = isProse(file) ? /^#{1,3}\s/ : OUTLINE_RE;
   return text
     .split("\n")
-    .filter((l) => OUTLINE_RE.test(l))
+    .filter((l) => re.test(l))
     .slice(0, maxLines)
     .map((l) => l.trim().slice(0, 140));
 }
@@ -101,6 +115,41 @@ const DOC_FILES = [
   ["pyproject.toml", 2000], ["Cargo.toml", 2000], ["go.mod", 1000],
 ] as const;
 
+const dirOf = (f: string) => (f.includes("/") ? f.slice(0, f.lastIndexOf("/") + 1) : "");
+const baseOf = (f: string) => f.slice(f.lastIndexOf("/") + 1);
+
+/**
+ * File paths grouped by directory ("src/adapters/: codex.ts opencode.ts pi.ts"), which costs far
+ * fewer tokens than one full path per line. Over budget, the remaining directories collapse to counts.
+ */
+export function compactFileList(files: string[], maxChars: number, perDir = 60): string {
+  const groups = new Map<string, string[]>();
+  for (const f of files) {
+    const d = dirOf(f);
+    const g = groups.get(d) ?? [];
+    g.push(baseOf(f));
+    groups.set(d, g);
+  }
+  const lines: string[] = [];
+  let used = 0;
+  let collapsed = 0;
+  const entries = [...groups.entries()];
+  for (let i = 0; i < entries.length; i++) {
+    const [d, names] = entries[i]!;
+    const shown = names.slice(0, perDir).join(" ") + (names.length > perDir ? ` …(+${names.length - perDir})` : "");
+    let line = `${d || "./"}: ${shown}`;
+    if (used + line.length > maxChars) line = `${d || "./"} (${names.length} files)`;
+    if (used + line.length > maxChars) {
+      collapsed = entries.length - i;
+      break;
+    }
+    lines.push(line);
+    used += line.length + 1;
+  }
+  if (collapsed) lines.push(`… (${collapsed} more directories)`);
+  return lines.join("\n");
+}
+
 export interface ContextPack {
   text: string;
   files: string[]; // files included in full
@@ -115,7 +164,75 @@ function git(cwd: string, args: string[]): string {
   }
 }
 
-/** Deterministic, budgeted context for the planner. No LLM calls. */
+interface Scored {
+  f: string;
+  score: number;
+  text?: string;
+}
+
+/**
+ * BM25-style relevance: a keyword that appears in most files ("json", "test", the project name)
+ * counts little, a rare one ("ratelimit", "formatreport") counts a lot, and long files don't win
+ * just by repeating common words. Path hits get a bonus.
+ */
+export function rankFiles(cwd: string, files: string[], kws: string[]): Scored[] {
+  const docs = files.map((f) => {
+    const text = isNoiseFile(f) ? undefined : readText(cwd, f);
+    const lowerPath = f.toLowerCase();
+    const lt = text?.toLowerCase() ?? "";
+    const tf = kws.map((k) => {
+      let n = 0;
+      if (lt) for (let i = lt.indexOf(k); i !== -1 && n < 20; i = lt.indexOf(k, i + k.length)) n++;
+      return n;
+    });
+    const inPath = kws.map((k) => lowerPath.includes(k));
+    return { f, text, tf, inPath, len: Math.max(1, approxTokens(lt)) };
+  });
+  const N = Math.max(1, docs.length);
+  const avgLen = docs.reduce((s, d) => s + d.len, 0) / N || 1;
+  const idf = kws.map((_, i) => {
+    const df = docs.filter((d) => d.tf[i]! > 0 || d.inPath[i]).length;
+    return Math.log(1 + (N - df + 0.5) / (df + 0.5));
+  });
+  const k1 = 1.2;
+  const b = 0.75;
+  return docs
+    .map((d) => {
+      let score = 0;
+      if (!isNoiseFile(d.f)) {
+        kws.forEach((_, i) => {
+          const tf = d.tf[i]!;
+          if (d.inPath[i]) score += idf[i]! * 2.5;
+          if (tf) score += idf[i]! * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * d.len) / avgLen)));
+        });
+        if (/(^|\/)(test|tests|__tests__|spec)\/|\.(test|spec)\./.test(d.f.toLowerCase())) score *= 0.7;
+        // Prose (design docs, changelogs) is keyword-dense and token-heavy, but rarely what a plan has to edit.
+        if (isProse(d.f)) score *= 0.6;
+      }
+      return { f: d.f, score, text: d.text };
+    })
+    .sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Which ranked files are pasted in full, by relevance relative to the best match:
+ * - at least CORE_REL: in full, if the budget allows;
+ * - at least FULL_FILE_MIN_REL: in full only if small (a large, half-relevant file is mostly wasted tokens);
+ * - at least OUTLINE_MIN_REL: outline only (the planner can ask for the file with need_files).
+ */
+const CORE_REL = 0.6;
+const FULL_FILE_MIN_REL = 0.3;
+const SMALL_FILE_TOKENS = 1500;
+const OUTLINE_MIN_REL = 0.1;
+
+/**
+ * Deterministic, budgeted context for the planner. No LLM calls.
+ *
+ * The budget is a ceiling, not a target: only files that are clearly relevant are pasted in full.
+ * Weakly related files appear in the repo map with an outline, and the planner can ask for them
+ * with `need_files`. Every planner call (plan, answer, amend) re-sends this pack at strong-model
+ * prices, so each irrelevant file here is paid for several times.
+ */
 export function buildContextPack(cwd: string, keywords: string[], budgetTokens: number): ContextPack {
   const files = listFiles(cwd);
   const kws = tokenize(keywords);
@@ -128,8 +245,10 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
 
   // 1. Project docs & manifest (small, high-signal)
   for (const [name, cap] of DOC_FILES) {
-    const t = readText(cwd, name);
-    if (t) push(`### ${name}\n\`\`\`\n${t.slice(0, cap)}${t.length > cap ? "\n…(truncated)" : ""}\n\`\`\``);
+    const raw = readText(cwd, name);
+    if (!raw) continue;
+    const t = compactText(raw);
+    push(`### ${name}\n\`\`\`\n${t.slice(0, cap)}${t.length > cap ? "\n…(truncated)" : ""}\n\`\`\``);
   }
 
   // 2. Git state
@@ -137,62 +256,47 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
   const log = git(cwd, ["log", "--oneline", "-5"]);
   if (log || status) push(`### git\nrecent commits:\n${log || "(none)"}\nstatus:\n${status || "(clean)"}`);
 
-  // 3. Rank files by keyword relevance
-  const scored = files.map((f) => {
-    const lower = f.toLowerCase();
-    let score = 0;
-    for (const k of kws) if (lower.includes(k)) score += 8;
-    let text: string | undefined;
-    if (kws.length) {
-      text = readText(cwd, f);
-      if (text) {
-        const lt = text.toLowerCase();
-        for (const k of kws) {
-          let n = 0;
-          for (let i = lt.indexOf(k); i !== -1 && n < 10; i = lt.indexOf(k, i + k.length)) n++;
-          score += n;
-        }
-      }
-    }
-    if (/(^|\/)(test|tests|__tests__|spec)\/|\.(test|spec)\./.test(lower)) score *= 0.7;
-    return { f, score, text };
-  });
-  scored.sort((a, b) => b.score - a.score);
-
-  // 4. Repo map: every path, plus outlines for relevant-ish files
-  const mapLines: string[] = [];
+  // 3. Rank files and choose what goes in full (decided before the map, so the map need not repeat it).
+  const scored = kws.length ? rankFiles(cwd, files, kws) : [];
+  const top = scored[0]?.score ?? 0;
   const mapBudget = Math.floor(budgetTokens * 0.25);
-  let mapUsed = 0;
-  const relevant = new Set(scored.filter((s) => s.score > 0).slice(0, 40).map((s) => s.f));
-  for (const f of files) {
-    const line = relevant.has(f)
-      ? `${f}\n${outline(scored.find((s) => s.f === f)?.text ?? readText(cwd, f) ?? "").map((l) => "    " + l).join("\n")}`
-      : f;
-    const t = approxTokens(line);
-    if (mapUsed + t > mapBudget) {
-      mapLines.push(`… (${files.length - mapLines.length} more files)`);
-      break;
-    }
-    mapLines.push(line.trimEnd());
-    mapUsed += t;
-  }
-  push(`### repo map (${files.length} files)\n${mapLines.join("\n")}`);
-
-  // 5. Full contents of top-ranked files until budget is spent
-  const included: string[] = [];
+  const fileBudget = budgetTokens - used - mapBudget;
+  const full: Array<{ f: string; body: string }> = [];
+  let fileUsed = 0;
   for (const { f, score, text } of scored) {
-    if (score <= 0) break;
+    if (score <= 0 || score < top * FULL_FILE_MIN_REL || full.length >= 25) break;
     if (DOC_FILES.some(([n]) => n === f)) continue; // already included above
-    const body = text ?? readText(cwd, f);
+    const body = text && compactText(text);
     if (!body) continue;
-    const block = `### ${f}\n\`\`\`\n${body}\n\`\`\``;
-    if (used + approxTokens(block) > budgetTokens) continue;
-    push(block);
-    included.push(f);
-    if (included.length >= 25) break;
+    const t = approxTokens(body) + 10;
+    if (score < top * CORE_REL && t > SMALL_FILE_TOKENS) continue; // half-relevant and large: outline only
+    if (fileUsed + t > fileBudget) continue; // too big for what's left: it still gets an outline below
+    full.push({ f, body });
+    fileUsed += t;
+  }
+  const inFull = new Set(full.map((x) => x.f));
+  const outlines = new Map<string, string[]>();
+  for (const { f, score, text } of scored) {
+    if (score <= 0 || score < top * OUTLINE_MIN_REL || outlines.size >= 30) break;
+    if (inFull.has(f) || !text || DOC_FILES.some(([n]) => n === f)) continue;
+    const o = outline(text, f);
+    if (o.length) outlines.set(f, o);
   }
 
-  return { text: sections.join("\n\n"), files: included, tokens: used };
+  // 4. Repo map: paths grouped by directory, plus outlines for relevant files not shown in full.
+  const plain = files.filter((f) => !outlines.has(f));
+  const outlineBlock = [...outlines].map(([f, o]) => `${f}\n${o.map((l) => "    " + l).join("\n")}`).join("\n");
+  const outlineText = outlineBlock && approxTokens(outlineBlock) < mapBudget / 2 ? outlineBlock : "";
+  const listText = compactFileList(outlineText ? plain : files, (mapBudget - approxTokens(outlineText)) * 4);
+  push(
+    `### repo map (${files.length} files)\n${listText}` +
+      (outlineText ? `\n\nrelated files not shown in full (outline; ask with need_files if you need one):\n${outlineText}` : ""),
+  );
+
+  // 5. Full contents of the clearly relevant files.
+  for (const { f, body } of full) push(`### ${f}\n\`\`\`\n${body}\n\`\`\``);
+
+  return { text: sections.join("\n\n"), files: full.map((x) => x.f), tokens: used };
 }
 
 export function readFilesBlock(cwd: string, paths: string[], budgetTokens: number): string {
@@ -200,7 +304,7 @@ export function readFilesBlock(cwd: string, paths: string[], budgetTokens: numbe
   let used = 0;
   for (const p of paths) {
     const t = readText(cwd, p);
-    const block = t === undefined ? `### ${p}\n(not found or not a text file)` : `### ${p}\n\`\`\`\n${t}\n\`\`\``;
+    const block = t === undefined ? `### ${p}\n(not found or not a text file)` : `### ${p}\n\`\`\`\n${compactText(t)}\n\`\`\``;
     if (used + approxTokens(block) > budgetTokens) {
       out.push(`### ${p}\n(skipped: context budget)`);
       continue;

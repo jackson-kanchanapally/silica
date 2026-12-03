@@ -5,7 +5,5 @@
 {{done}}
 
 # YOUR STEP
-```json
 {{step}}
-```
 {{retry}}

@@ -200,7 +200,8 @@ async function init(cwd: string, planner?: string, executor?: string, mid?: stri
     ...(mid ? { mid } : {}),
     budgets: { context_pack_tokens: 20000, step_max_tool_calls: 40, step_timeout_min: 10, task_max_cost_usd: 5 },
     policy: {
-      approve_plan: true, executability_check: true, final_review: "auto", executor_retries: 2,
+      approve_plan: true, executability_check: true, helper_thinking: "off", answer_thinking: "low",
+      final_review: "auto", executor_retries: 2,
       lean_executor: true, git_branch: true, checkpoint_commits: true, require_clean_tree: true,
     },
     verify,
@@ -211,7 +212,8 @@ async function init(cwd: string, planner?: string, executor?: string, mid?: stri
     "# List models with `pi --list-models` or `opencode models`.\n" +
     "# Optional: mid: <spec> for an escalation tier; reviewer: <spec> (defaults to planner)\n" +
     "# Optional price table (USD per 1M tokens) for harnesses that don't report cost:\n" +
-    "# prices:\n#   gpt-5.5: { input: 1.25, output: 10, cacheRead: 0.125 }\n";
+    "# prices:\n#   gpt-5.5: { input: 1.25, output: 10, cacheRead: 0.125 }\n" +
+    "#   ergo: { input: 1, output: 3, cacheRead: 0.03 }   # Amazon Ergo on Bedrock\n";
   writeFileSync(path, header + YAML.stringify(doc));
   if (!existsSync(join(cwd, ".silica", ".gitignore"))) writeFileSync(join(cwd, ".silica", ".gitignore"), "runs/\n");
   log.ok(`wrote ${path}`);

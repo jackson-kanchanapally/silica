@@ -14,4 +14,4 @@ Current uncommitted changes in the working tree:
 {{diff}}
 ```
 Rewrite the step so the executor can succeed: be more explicit and give exact code in "guidance" where it went wrong. You may also fix a wrong verify command. Keep the same "id".
-Reply with ONLY the revised step as JSON in a ```json block.
+Reply with ONLY the revised step as JSON in a ```json block, omitting fields that would be empty.

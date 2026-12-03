@@ -6,22 +6,22 @@ If the context above is missing a file you truly need to plan correctly, you may
 ```json
 { "need_files": ["path/one", "path/two"] }
 ```
-Otherwise reply with ONLY the plan as JSON in a ```json block:
+Otherwise reply with ONLY the plan as JSON in a ```json block. Omit any field that would be empty ("", [] or {}); defaults fill them in. "difficulty" is "low" (the default, may be omitted), "medium" or "high".
 ```json
 {
-  "summary": "one paragraph",
+  "summary": "one or two sentences",
   "steps": [
     {
       "id": "s1",
       "title": "short title",
-      "files": { "create": [], "modify": [], "read": [] },
+      "files": { "create": ["…"], "modify": ["…"], "read": ["…"] },
       "instructions": "…",
       "guidance": "…",
       "constraints": ["…"],
       "acceptance": ["…"],
       "verify": ["…"],
-      "depends_on": [],
-      "difficulty": "low"
+      "depends_on": ["…"],
+      "difficulty": "medium"
     }
   ],
   "final_verify": ["full test suite / build command"],
