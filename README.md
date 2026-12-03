@@ -24,6 +24,7 @@ your prompt ─▶ polish (cheap) ─▶ plan (strong, high thinking) ─▶ exe
 | Unsafe edits | Works on a `silica/…` branch with a checkpoint commit per step; `silica undo` discards everything |
 
 > 📖 **New here? Read the [User Guide](docs/GUIDE.md)**: install, setup, workflows, configuration, troubleshooting.
+> Using **Codex CLI** or **Google Antigravity**? See [Using Silica with Codex and Antigravity](docs/CODEX-AND-ANTIGRAVITY.md).
 
 ## Install
 

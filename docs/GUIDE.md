@@ -65,7 +65,7 @@ All changes land on a separate `silica/…` git branch with one commit per step.
 
 If your agent can't answer a prompt on its own, Silica can't either. Sort out the agent's login first.
 
-**Codex and Antigravity specifics**
+**Codex and Antigravity specifics** (full walkthrough: [Using Silica with Codex and Antigravity](CODEX-AND-ANTIGRAVITY.md))
 - Codex specs have no provider prefix: `codex:<model>[:thinking]`. Silica reads the models your account can use from `~/.codex/models_cache.json` (written by Codex itself), including usable models Codex hides from its picker. Codex reports no cost; Silica prices its calls from pi's catalog when pi is installed.
 - Every Codex CLI call carries about 14.5k tokens of built-in instructions, so short planning and review calls cost more through `codex` than through pi with the same OpenAI login. If you have both, `silica models` lists both routes; consider pi for the planner.
 - Antigravity specs: `antigravity:<model>[:thinking]`, e.g. `antigravity:gemini-4-hydrogen:high`. Effort variants listed by `agy models` (`…-low`, `…-high`) are folded into one model, and Silica sets the level with `--effort`.
