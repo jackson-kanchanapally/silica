@@ -1,5 +1,5 @@
 import type { RunEvent, RunRequest, Thinking } from "../types.js";
-import { commonFatal, summarize, type Adapter, type ParseState } from "./runner.js";
+import { commonFatal, summarize, useStdin, type Adapter, type ParseState } from "./runner.js";
 
 /**
  * Codex CLI adapter. EXPERIMENTAL: built from the official non-interactive docs
@@ -22,6 +22,8 @@ export const codexAdapter: Adapter = {
     if (req.spec.thinking) args.push("-c", `model_reasoning_effort="${EFFORT[req.spec.thinking]}"`);
     args.push("--sandbox", req.tools === "none" ? "read-only" : "workspace-write");
     const prompt = req.systemAppend ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt;
+    // `codex exec -` reads the prompt from stdin (per the docs; unverified like the rest of this adapter).
+    if (useStdin(prompt)) return { cmd: "codex", args: [...args, "-"], stdin: prompt };
     args.push("--", prompt);
     return { cmd: "codex", args };
   },

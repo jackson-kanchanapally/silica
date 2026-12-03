@@ -15,6 +15,9 @@ export const TaskSpec = z.object({
   route: Route.default("standard"),
   route_reason: z.string().default(""),
   clarifications: z.array(z.object({ q: z.string(), a: z.string() })).default([]),
+  /** The user's words, verbatim. Set by Silica (not the model): every later phase treats it as the
+   *  source of truth, because the polished fields are a paraphrase and paraphrases lose exact names. */
+  original_request: z.string().default(""),
 });
 export type TaskSpec = z.infer<typeof TaskSpec>;
 
@@ -57,7 +60,8 @@ export const CheckReply = z.object({
   questions: z.array(z.object({ step: z.string(), question: z.string() })).default([]),
 });
 export const CheckAnswers = z.object({
-  answers: z.array(z.object({ step: z.string(), answer: z.string() })).default([]),
+  // `id` pairs an answer with its question (q1, q2…); several questions may share one step.
+  answers: z.array(z.object({ id: z.string().optional(), step: z.string().optional(), answer: z.string() })).default([]),
 });
 
 export const ReviewReply = z.object({

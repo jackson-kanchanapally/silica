@@ -54,6 +54,17 @@ export const ConfigSchema = z.object({
       final_review: z.enum(["auto", "always", "never"]).default("auto"),
       executor_retries: z.number().default(2),
       lean_executor: z.boolean().default(true),
+      // The planner model always stays the strongest; adaptive thinking only lowers its
+      // reasoning depth for routine phases (hard tasks and failure recovery keep the full level).
+      adaptive_thinking: z.boolean().default(true),
+      thinking: z
+        .object({
+          plan_standard: z.enum(THINKING).default("medium"),
+          answer: z.enum(THINKING).default("low"),
+          review: z.enum(THINKING).default("low"),
+        })
+        .prefault({}),
+      inline_files_tokens: z.number().default(8000), // current file contents given to each step
       git_branch: z.boolean().default(true),
       checkpoint_commits: z.boolean().default(true),
       require_clean_tree: z.boolean().default(true),
@@ -81,6 +92,27 @@ export function parseModelSpec(s: string): ModelSpec {
   const model = modelParts.join(":");
   if (!model) throw new Error(`"${s}": missing model`);
   return { harness, model, ...(thinking ? { thinking } : {}) };
+}
+
+/** `silica init` writes "<provider>/<strong-model>"-style placeholders when no model was given. */
+export function isPlaceholder(model: string): boolean {
+  return /[<>]/.test(model);
+}
+
+/**
+ * Same harness and model, ignoring the thinking level. Adaptive thinking runs one model at several
+ * levels, so "pi:x/y:minimal" and "pi:x/y:xhigh" are the same model for accounting purposes.
+ */
+export function sameModel(a: string, b: string): boolean {
+  const base = (s: string) => {
+    try {
+      const p = parseModelSpec(s);
+      return `${p.harness}:${p.model}`;
+    } catch {
+      return s;
+    }
+  };
+  return base(a) === base(b);
 }
 
 export function formatSpec(s: ModelSpec): string {
@@ -130,6 +162,15 @@ export function loadConfig(cwd: string, o: Overrides = {}): Config {
     );
   }
   const cfg = res.data;
+  for (const role of ["planner", "executor", "mid", "reviewer"] as const) {
+    const spec = cfg[role];
+    if (spec && isPlaceholder(spec.model)) {
+      throw new Error(
+        `${role} is still the placeholder "${formatSpec(spec)}" from \`silica init\`. ` +
+          `Edit .silica/config.yaml (or pass --${role === "reviewer" ? "planner" : role}); list models with \`pi --list-models\` or \`opencode models\`.`,
+      );
+    }
+  }
   if (o.yes) cfg.policy.approve_plan = false;
   if (o.noReview) cfg.policy.final_review = "never";
   if (o.noCheck) cfg.policy.executability_check = false;

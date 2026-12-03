@@ -10,6 +10,9 @@ import { formatSpec, loadConfig, parseModelSpec, type Config, type Overrides } f
 import { detectVerify } from "./context.js";
 import * as git from "./git.js";
 import { formatReport, Ledger } from "./ledger.js";
+import * as B from "./bench.js";
+import * as M from "./models.js";
+import type { BenchConfigName } from "./bench.js";
 import { BudgetExceeded, Pipeline } from "./pipeline.js";
 import { newRunDir, readJson, resolveRun, type RunMeta } from "./runs.js";
 import type { HarnessId, ModelSpec } from "./types.js";
@@ -21,17 +24,22 @@ const HELP = `${color.bold("silica")} ${VERSION}: strong model plans, cheap mode
 
 Usage
   silica init   [--planner SPEC] [--executor SPEC] [--mid SPEC] [--force]
+                                     no SPEC → strongest available model plans, a cheap one executes
+  silica models [--harness pi|opencode]  list the models you can use, ranked by strength
   silica doctor [--ping]              check setup (--ping sends a tiny prompt to each model)
   silica run    "<task>"  [options]   polish → plan → execute → verify → review
   silica plan   "<task>"  [options]   stop after the plan (saved under .silica/runs/<id>/)
   silica exec   [run-id]  [options]   execute a saved (possibly hand-edited) plan
   silica report [run-id]              token & cost ledger (default: latest run)
-  silica undo   [run-id]              delete the run's branch and return to the base branch
+  silica undo   [run-id] [--yes]     delete the run's branches and return to where the run started
+  silica bench  [--tasks a,b] [--reps N] [--configs silica,strong,cheap] [--concurrency N] [--check]
+                                     compare Silica vs the strong model alone vs the cheap model alone
 
 SPEC = harness:provider/model[:thinking]
   harness  pi | opencode | codex
   thinking off | minimal | low | medium | high | xhigh | max
-  e.g.  pi:openai-codex/gpt-5.5:high   opencode:opencode/big-pickle   codex:gpt-5.5:high
+  Run \`silica models\` to see the models YOUR pi/opencode can use, ranked strongest first.
+  \`silica init\` with no flags picks the strongest working model as planner automatically.
 
 Options
   --planner SPEC     override planner     --executor SPEC   override executor
@@ -52,6 +60,12 @@ async function main() {
       "no-check": { type: "boolean" },
       force: { type: "boolean" },
       ping: { type: "boolean" },
+      tasks: { type: "string" },
+      reps: { type: "string" },
+      configs: { type: "string" },
+      concurrency: { type: "string" },
+      check: { type: "boolean" },
+      harness: { type: "string" },
       cwd: { type: "string", short: "C" },
       file: { type: "string", short: "f" },
       help: { type: "boolean", short: "h" },
@@ -71,6 +85,8 @@ async function main() {
   switch (cmd) {
     case "init":
       return init(cwd, values.planner, values.executor, values.mid, values.force);
+    case "models":
+      return models(values.harness);
     case "doctor":
       return doctor(cwd, overrides, values.ping);
     case "run":
@@ -88,8 +104,16 @@ async function main() {
       console.log(`${color.bold(id)} · ${meta.status} · ${meta.request.slice(0, 80)}\n`);
       return console.log(formatReport(ledger.records, meta.planner, ledger));
     }
+    case "bench":
+      return bench(cwd, overrides, {
+        tasks: values.tasks?.split(",").filter(Boolean),
+        reps: Number(values.reps ?? 1),
+        configs: (values.configs ?? "silica,strong,cheap").split(",").filter(Boolean) as BenchConfigName[],
+        concurrency: Number(values.concurrency ?? 3),
+        check: values.check,
+      });
     case "undo":
-      return undo(cwd, rest[0]);
+      return undo(cwd, rest[0], values.yes);
     default:
       throw new Error(`Unknown command "${cmd}". Run \`silica --help\`.`);
   }
@@ -160,21 +184,94 @@ async function guard(p: Pipeline, fn: () => Promise<boolean>, planOnly = false) 
   if (!planOnly && p.meta.branch) {
     console.log(
       "\n" + (ok ? color.green("✓ done") : color.red("✗ not finished")) +
-        ` on branch ${color.bold(p.meta.branch)}. Review with \`git diff ${p.meta.baseBranch}...${p.meta.branch}\`, ` +
+        ` on branch ${color.bold(p.meta.branch)}. Review with \`git diff ${p.meta.baseBranch ?? p.meta.base?.slice(0, 12)}...${p.meta.branch}\`, ` +
         `merge it yourself, or discard with \`silica undo ${p.meta.id}\`.`,
     );
   }
-  if (!ok && !planOnly) process.exitCode = 1;
+  if (!ok) process.exitCode = 1; // includes `silica plan` failures, so scripts/CI can tell
 }
 
-async function undo(cwd: string, runId?: string) {
+async function undo(cwd: string, runId?: string, yes?: boolean) {
   const { dir, id } = resolveRun(cwd, runId);
   const meta = readJson<RunMeta>(dir, "run.json");
-  if (!meta.branch || !meta.baseBranch) throw new Error(`Run ${id} did not create a branch; nothing to undo.`);
-  console.log(`This will discard uncommitted changes, check out ${color.bold(meta.baseBranch)} and DELETE branch ${color.bold(meta.branch)}.`);
-  if (!interactive() || !(await confirm("Continue?"))) return console.log("Cancelled.");
-  git.checkoutAndDelete(cwd, meta.baseBranch, meta.branch);
-  log.ok(`back on ${meta.baseBranch}; deleted ${meta.branch}`);
+  const all = [...(meta.previousBranches ?? []), ...(meta.branch ? [meta.branch] : [])];
+  const branches = [...new Set(all)].filter((b) => git.branchExists(cwd, b));
+  if (!branches.length) throw new Error(`Run ${id} has no branches left to undo.`);
+  const target = git.undoTarget(cwd, all, meta.baseBranch, meta.base);
+  if (!target) throw new Error(`Run ${id} has no recorded starting point; delete ${branches.join(", ")} manually.`);
+  const targetLabel = target === meta.baseBranch ? target : `${target.slice(0, 8)} (detached)`;
+  const current = git.currentBranch(cwd);
+  console.log(`This will DELETE ${branches.map((b) => color.bold(b)).join(", ")}.`);
+  if (current && branches.includes(current)) {
+    console.log(`You are on ${current}: its uncommitted changes are discarded and you'll be moved to ${color.bold(targetLabel)}.`);
+  }
+  if (!yes) {
+    if (!interactive()) return console.log("Cancelled: no terminal to confirm. Pass --yes to undo from a script.");
+    if (!(await confirm("Continue?"))) return console.log("Cancelled.");
+  }
+  for (const r of git.undoAll(cwd, branches, target)) {
+    if (r.movedTo) log.ok(`moved to ${targetLabel}`);
+    if (r.deleted) log.ok(`deleted ${r.branch}`);
+  }
+}
+
+async function bench(
+  cwd: string,
+  o: Overrides,
+  opts: { tasks?: string[]; reps: number; configs: BenchConfigName[]; concurrency: number; check?: boolean },
+) {
+  const tasks = B.loadTasks(opts.tasks);
+  if (opts.check) {
+    log.phase("Checking benchmark tasks (hidden tests must fail before, pass with the reference)");
+    const res = B.checkTasks(tasks);
+    for (const r of res) log.info(`${r.ok ? color.green("✓") : color.red("✗")} ${r.task.padEnd(10)} before ${r.before}  after ${r.after}`);
+    if (res.some((r) => !r.ok)) process.exitCode = 1;
+    return;
+  }
+  const bad = opts.configs.filter((c) => !["silica", "strong", "cheap"].includes(c));
+  if (bad.length) throw new Error(`Unknown config(s): ${bad.join(", ")} (use silica, strong, cheap)`);
+  for (const [flag, v] of [["--reps", opts.reps], ["--concurrency", opts.concurrency]] as const) {
+    if (!Number.isInteger(v) || v < 1) throw new Error(`${flag} must be a whole number ≥ 1`);
+  }
+  if (!opts.configs.length) throw new Error("--configs is empty (use silica, strong, cheap)");
+  const cfg = loadConfig(cwd, { ...o, yes: true });
+  // A provider failure (out of credit, auth) poisons every later run: stop scheduling new ones.
+  let abort: string | undefined;
+  const jobs: Array<() => Promise<B.BenchResult | undefined>> = [];
+  for (let rep = 1; rep <= opts.reps; rep++)
+    for (const t of tasks) for (const c of opts.configs) jobs.push(async () => (abort ? undefined : B.runOne(t, c, rep, cfg)));
+  log.phase(`Benchmark: ${tasks.map((t) => t.id).join(", ")} × ${opts.configs.join(", ")} × ${opts.reps} rep(s) = ${jobs.length} runs`);
+  log.info(color.dim(`strong: ${formatSpec(cfg.planner)} · cheap: ${formatSpec(cfg.executor)} · concurrency ${opts.concurrency}`));
+  const prevQuiet = process.env.SILICA_QUIET;
+  process.env.SILICA_QUIET = "1"; // pipeline logs from parallel runs would interleave
+  let done = 0;
+  let all: Array<B.BenchResult | undefined>;
+  try {
+    all = await B.pool(jobs, opts.concurrency, (r) => {
+      if (!r) return;
+      console.log(`  [${++done}/${jobs.length}] ${B.formatLine(r)}`);
+      if (r.infraError && !abort) {
+        abort = r.error;
+        // console, not log: the benchmark's own messages must not be silenced by SILICA_QUIET.
+        console.error(color.red(`  ✗ provider error, stopping the benchmark: ${r.error?.slice(0, 160)}`));
+      }
+    });
+  } finally {
+    if (prevQuiet === undefined) delete process.env.SILICA_QUIET;
+    else process.env.SILICA_QUIET = prevQuiet;
+  }
+  const ran = all.filter((r): r is B.BenchResult => Boolean(r));
+  const results = ran.filter((r) => !r.infraError); // infra failures say nothing about quality
+  if (results.length < jobs.length) {
+    log.warn(`${jobs.length - results.length} of ${jobs.length} runs excluded (provider errors or not started); the report covers completed runs only`);
+  }
+  if (!results.length) process.exitCode = 1; // nothing measured: don't report success
+  const report = B.formatReport(results, cfg);
+  const outDir = join(cwd, ".silica", "bench", new Date().toISOString().replace(/[:.]/g, "-"));
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, "results.json"), JSON.stringify(ran, null, 2));
+  writeFileSync(join(outDir, "report.md"), report + "\n");
+  console.log("\n" + report + `\n\nSaved: ${outDir}`);
 }
 
 const HARNESSES: HarnessId[] = ["pi", "opencode", "codex"];
@@ -182,6 +279,7 @@ const HARNESSES: HarnessId[] = ["pi", "opencode", "codex"];
 async function init(cwd: string, planner?: string, executor?: string, mid?: string, force?: boolean) {
   const path = join(cwd, ".silica", "config.yaml");
   if (existsSync(path) && !force) throw new Error(`${path} exists (use --force to overwrite).`);
+  for (const s of [planner, executor, mid]) if (s) parseModelSpec(s); // validate before slow harness probes
   log.phase("Detecting harnesses");
   const found: HarnessId[] = [];
   for (const h of HARNESSES) {
@@ -190,7 +288,12 @@ async function init(cwd: string, planner?: string, executor?: string, mid?: stri
     log.info(`${d.installed ? color.green("✓") : color.dim("·")} ${h} ${color.dim(d.version ?? "not found")}`);
   }
   if (!found.length) throw new Error("None of pi, opencode or codex is installed.");
-  for (const s of [planner, executor, mid]) if (s) parseModelSpec(s); // validate early
+
+  if (!planner || !executor) {
+    const auto = await autoSelect(cwd, found, planner, executor);
+    planner ??= auto.planner;
+    executor ??= auto.executor;
+  }
 
   const verify = detectVerify(cwd);
   const h = found[0]!;
@@ -208,15 +311,103 @@ async function init(cwd: string, planner?: string, executor?: string, mid?: stri
   mkdirSync(dirname(path), { recursive: true });
   const header =
     "# Silica config. Role format: harness:provider/model[:thinking]\n" +
-    "# List models with `pi --list-models` or `opencode models`.\n" +
+    "# See every model you can use, ranked strongest first: `silica models`.\n" +
     "# Optional: mid: <spec> for an escalation tier; reviewer: <spec> (defaults to planner)\n" +
     "# Optional price table (USD per 1M tokens) for harnesses that don't report cost:\n" +
-    "# prices:\n#   gpt-5.5: { input: 1.25, output: 10, cacheRead: 0.125 }\n";
+    "# prices:\n#   <model-id>: { input: 1.25, output: 10, cacheRead: 0.125 }\n";
   writeFileSync(path, header + YAML.stringify(doc));
   if (!existsSync(join(cwd, ".silica", ".gitignore"))) writeFileSync(join(cwd, ".silica", ".gitignore"), "runs/\n");
   log.ok(`wrote ${path}`);
-  if (!planner || !executor) log.warn("edit planner/executor in the config, then run `silica doctor`");
+  if (!planner || !executor) log.warn("no working model found for every role: edit planner/executor in the config, then run `silica doctor --ping`");
   log.info(`verify: ${verify.length ? verify.join(", ") : color.yellow("none detected; add commands under `verify:`")}`);
+}
+
+/**
+ * Pick the planner (strongest model the user can actually run) and the executor (cheap, same
+ * provider family first). Every pick is verified with a real one-line prompt; models the account
+ * can't use (quota, plan restrictions, auth) are skipped.
+ */
+async function autoSelect(
+  cwd: string, harnesses: HarnessId[], planner?: string, executor?: string,
+): Promise<{ planner?: string; executor?: string }> {
+  log.phase("Finding the best models you can use");
+  const catalog = await M.discover(harnesses);
+  const ranked = M.rankByStrength(catalog);
+  if (!ranked.length) {
+    log.warn("couldn't read a model list from pi/opencode; pass --planner and --executor");
+    return {};
+  }
+  log.dim(`${ranked.length} usable models found; verifying picks with a one-line prompt each`);
+  const ping: M.Pinger = (spec) => pingModel(cwd, spec);
+  const onAttempt = (m: M.CatalogModel, err: string | undefined) => {
+    if (err) log.dim(`  ✗ ${m.harness}:${m.model}  ${err.replace(/^ping failed: /, "").replace(/\s+/g, " ").slice(0, 110)}`);
+  };
+
+  let plannerModel: M.CatalogModel | undefined;
+  let plannerSpec = planner;
+  if (!planner) {
+    log.info("planner: trying the strongest models first…");
+    const pick = await M.firstWorking(ranked, ping, { thinking: M.plannerThinking, onAttempt });
+    if (pick.model) {
+      plannerModel = pick.model;
+      plannerSpec = formatSpec(M.toSpec(pick.model, M.plannerThinking(pick.model)));
+      const rank = ranked.indexOf(pick.model) + 1;
+      log.ok(`planner:  ${plannerSpec}  ${color.dim(`${priceLabel(pick.model)} · #${rank} of ${ranked.length} by strength, strongest that answered`)}`);
+    } else log.warn(`no planner candidate answered (${pick.tried.length} tried)`);
+  } else {
+    const p = parseModelSpec(planner);
+    plannerModel = catalog.find((m) => m.harness === p.harness && m.model === p.model);
+  }
+
+  let executorSpec = executor;
+  if (!executor) {
+    const anchor = plannerModel ?? ranked[0]!;
+    log.info("executor: trying the cheapest models first…");
+    const pick = await M.firstWorking(M.executorCandidates(catalog, anchor), ping, { onAttempt });
+    if (pick.model) {
+      executorSpec = formatSpec(M.toSpec(pick.model));
+      const same = pick.model.provider === anchor.provider ? " from the same provider" : "";
+      log.ok(`executor: ${executorSpec}  ${color.dim(priceLabel(pick.model) + " · cheapest working model" + same)}`);
+    } else log.warn(`no executor candidate answered (${pick.tried.length} tried)`);
+  }
+  return { planner: plannerSpec, executor: executorSpec };
+}
+
+const priceLabel = (m: M.CatalogModel) =>
+  m.costIn === undefined && m.costOut === undefined ? "price unknown" : `$${m.costIn ?? 0}/$${m.costOut ?? 0} per 1M in/out`;
+
+async function models(harness?: string) {
+  if (harness && !HARNESSES.includes(harness as HarnessId)) throw new Error(`--harness must be one of ${HARNESSES.join(", ")}`);
+  const wanted = harness ? [harness as HarnessId] : HARNESSES;
+  const installed: HarnessId[] = [];
+  for (const h of wanted) if ((await detect(h)).installed) installed.push(h);
+  if (!installed.includes("pi") && !installed.includes("opencode")) {
+    throw new Error("Model listing needs pi or opencode (Codex doesn't expose a model catalog; pass codex specs by hand).");
+  }
+  const catalog = await M.discover(installed);
+  const ranked = M.rankByStrength(catalog);
+  if (!ranked.length) throw new Error("No models found. Log in to a provider in pi/opencode first.");
+  const planner = ranked[0]!;
+  const executor = M.executorCandidates(catalog, planner)[0];
+  const rows = ranked.map((m, i) => [
+    String(i + 1),
+    `${m.harness}:${m.model}`,
+    m.costIn === undefined ? "?" : `$${m.costIn}`,
+    m.costOut === undefined ? "?" : `$${m.costOut}`,
+    m.reasoning ? (m.thinkingLevels.length ? m.thinkingLevels.join(",") : "yes") : "-",
+    m === planner ? "← planner" : m === executor ? "← executor" : "",
+  ]);
+  const head = ["#", "spec", "in/1M", "out/1M", "thinking", ""];
+  const w = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i]!.length)));
+  console.log(head.map((h, i) => h.padEnd(w[i]!)).join("  "));
+  for (const r of rows) console.log(r.map((c, i) => c.padEnd(w[i]!)).join("  "));
+  const hidden = catalog.length - ranked.length;
+  console.log(
+    color.dim(
+      `\nRanked by price (providers price their strongest models highest). ${hidden ? hidden + " special-purpose models hidden. " : ""}` +
+        "Suggestions aren't verified yet: `silica init` pings them and skips models your account can't use.",
+    ),
+  );
 }
 
 const execP = promisify(execFile);
@@ -258,11 +449,14 @@ async function doctor(cwd: string, o: Overrides, ping?: boolean) {
 
 /** Send a tiny real prompt: catches "model not available on this account" before a run does. */
 async function pingModel(cwd: string, spec: ModelSpec): Promise<string | undefined> {
-  const res = await runAdapter(adapters[spec.harness], {
-    prompt: "Reply with exactly: PONG", spec, cwd, tools: "none", lean: true, timeoutMs: 120_000,
-  });
-  if (res.fatalError || res.error) return `ping failed: ${(res.fatalError ?? res.error)!.slice(0, 160)}`;
-  if (!/PONG/i.test(res.finalText)) return `ping failed: ${res.killedReason ?? "unexpected reply"} ${res.finalText.slice(0, 80)}`;
+  const once = () =>
+    runAdapter(adapters[spec.harness], { prompt: "Reply with exactly: PONG", spec, cwd, tools: "none", lean: true, timeoutMs: 120_000 });
+  let res = await once();
+  // An empty reply is usually transient (a reasoning-only turn, a dropped stream): try once more.
+  if (!res.fatalError && !res.finalText.trim()) res = await once();
+  if (res.fatalError || (res.error && !res.finalText)) return `ping failed: ${(res.fatalError ?? res.error)!.slice(0, 160)}`;
+  if (!res.finalText.trim()) return `ping failed: empty reply twice (the model may be answering with reasoning only)`;
+  if (!/PONG/i.test(res.finalText)) return `ping failed: ${res.killedReason ?? "unexpected reply"}: ${res.finalText.slice(0, 80)}`;
   return undefined;
 }
 

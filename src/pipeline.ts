@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import { adapters, runAdapter } from "./adapters/index.js";
+import type { EventSink } from "./adapters/runner.js";
 import { formatSpec, reviewerOf, type Config } from "./config.js";
 import { buildContextPack, detectVerify, isGitRepo, listFiles, readFilesBlock } from "./context.js";
 import * as git from "./git.js";
@@ -10,7 +11,8 @@ import { readJson, slugify, writeJson, type RunMeta } from "./runs.js";
 import {
   CheckAnswers, CheckReply, Plan, PlannerReply, ReviewReply, Step, TaskSpec,
 } from "./schemas.js";
-import type { ModelSpec, Phase, Role, RunRequest, RunResult } from "./types.js";
+import { acceptedLevels, lighterThinking } from "./models.js";
+import type { ModelSpec, Phase, Role, RunRequest, RunResult, Thinking } from "./types.js";
 import { color, confirm, interactive, log, ask } from "./ui.js";
 import { formatFailures, isDangerous, runVerify } from "./verify.js";
 import { join } from "node:path";
@@ -19,21 +21,41 @@ export class BudgetExceeded extends Error {}
 export class HarnessError extends Error {}
 /** Quota/auth/model errors: retrying or escalating to the same model is pointless. */
 export class FatalHarnessError extends Error {}
+/** The run finished but produced no answer (reasoning-only turn, dropped stream, transient 5xx). Worth one retry. */
+export class EmptyAnswerError extends HarnessError {}
 
 type CallReq = Omit<RunRequest, "spec" | "cwd" | "timeoutMs"> & { timeoutMs?: number };
+
+/** Runs one model call. Injectable so the whole pipeline can be tested without real harnesses. */
+export type ModelRunner = (req: RunRequest, onEvent: EventSink) => Promise<RunResult>;
+
+export const defaultRunner: ModelRunner = (req, onEvent) => runAdapter(adapters[req.spec.harness], req, onEvent);
+
+export interface PipelineOptions {
+  runner?: ModelRunner;
+  /** Thinking levels a model accepts (for adaptive thinking). Default: the harness catalog. */
+  levels?: (spec: ModelSpec) => Promise<Thinking[] | undefined>;
+}
 
 export class Pipeline {
   readonly ledger: Ledger;
   private sharedCtx?: string;
   private defaultVerify: string[];
   private gitOn: boolean;
+  private runner: ModelRunner;
+  private levels: (spec: ModelSpec) => Promise<Thinking[] | undefined>;
+  /** Set when any step needed more than one attempt or a final fix: the review then gets full thinking. */
+  private escalated = false;
 
   constructor(
     readonly cwd: string,
     readonly cfg: Config,
     readonly runDir: string,
     readonly meta: RunMeta,
+    opts: PipelineOptions = {},
   ) {
+    this.runner = opts.runner ?? defaultRunner;
+    this.levels = opts.levels ?? acceptedLevels;
     this.ledger = new Ledger(join(runDir, "ledger.jsonl"), cfg.prices);
     this.defaultVerify = cfg.verify.length ? cfg.verify : detectVerify(cwd);
     this.gitOn = isGitRepo(cwd);
@@ -42,14 +64,18 @@ export class Pipeline {
   // ───────────────────────────── model calls ─────────────────────────────
 
   private async call(role: Role, phase: Phase, spec: ModelSpec, req: CallReq, step?: string): Promise<RunResult> {
-    const adapter = adapters[spec.harness];
     const label = `${role} ${color.dim(formatSpec(spec))}`;
     log.dim(`${phase} → ${label}`);
     let stderr = "";
-    const res = await runAdapter(
-      adapter,
+    // Tool-less calls must say so explicitly: models trained for agents otherwise "call" a tool
+    // anyway and the call comes back as raw markup text instead of an answer.
+    const systemAppend = req.tools === "none"
+      ? [NO_TOOLS_NOTE, req.systemAppend].filter(Boolean).join("\n\n")
+      : req.systemAppend;
+    const res = await this.runner(
       {
         ...req,
+        systemAppend,
         spec,
         cwd: this.cwd,
         timeoutMs: req.timeoutMs ?? this.cfg.budgets.planner_timeout_min * 60_000,
@@ -77,7 +103,7 @@ export class Pipeline {
     }
     if (!res.finalText && !res.killedReason) {
       const why = res.error ?? (stderr.trim().slice(-800) || `exit code ${res.exitCode}, no output`);
-      throw new HarnessError(`${formatSpec(spec)} returned no answer: ${why}`);
+      throw new EmptyAnswerError(`${formatSpec(spec)} returned no answer: ${why}`);
     }
     return res;
   }
@@ -86,18 +112,49 @@ export class Pipeline {
   private async callJson<T extends z.ZodTypeAny>(
     schema: T, role: Role, phase: Phase, spec: ModelSpec, req: CallReq, shape: string,
   ): Promise<z.infer<T>> {
-    const res = await this.call(role, phase, spec, req); // throws on empty answers
+    let res: RunResult;
+    try {
+      res = complete(await this.call(role, phase, spec, req), spec); // throws on empty/killed
+    } catch (e) {
+      if (!(e instanceof EmptyAnswerError)) throw e; // killed runs and fatal errors are not retried
+      log.warn(`${role} gave no answer, retrying once: ${e.message.slice(0, 120)}`);
+      res = complete(await this.call(role, phase, spec, req), spec);
+    }
+    if (looksLikeToolCall(res.finalText)) {
+      // Not malformed JSON but an attempted tool call: repair can't recover content that was never
+      // written, so ask the same model again with a firm reminder.
+      log.warn(`${role} tried to call a tool in a tool-less step; asking again`);
+      res = complete(await this.call(role, phase, spec, { ...req, prompt: req.prompt + "\n\n" + TOOL_RETRY_NOTE }), spec);
+    }
     try {
       return parseWith(schema, res.finalText);
     } catch (e) {
+      if (looksLikeToolCall(res.finalText)) {
+        throw new HarnessError(`${formatSpec(spec)} keeps trying to call tools instead of answering (tools are disabled for ${phase})`);
+      }
       log.warn(`invalid JSON from ${role}, repairing with executor: ${(e as Error).message.slice(0, 160)}`);
-      const fixed = await this.call("executor", phase, this.cfg.executor, {
-        prompt: render("repair-json", { error: (e as Error).message, shape, text: res.finalText }),
-        tools: "none",
-        lean: true,
-      });
+      const fixed = complete(
+        await this.call("executor", phase, this.cfg.executor, {
+          prompt: render("repair-json", { error: (e as Error).message, shape, text: res.finalText }),
+          tools: "none",
+          lean: true,
+        }),
+        this.cfg.executor,
+      );
       return parseWith(schema, fixed.finalText);
     }
+  }
+
+  /**
+   * Same model, lighter reasoning for routine phases. `want` undefined = keep the configured level
+   * (hard tasks, failure recovery). Only ever lowers; unknown model capabilities = unchanged.
+   */
+  private async light(spec: ModelSpec, want: Thinking | undefined): Promise<ModelSpec> {
+    if (!want || !this.cfg.policy.adaptive_thinking || !spec.thinking) return spec;
+    const t = lighterThinking(await this.levels(spec).catch(() => undefined), spec.thinking, want);
+    if (t === spec.thinking) return spec;
+    log.dim(`thinking ${spec.thinking} → ${t} for this phase (adaptive_thinking)`);
+    return { ...spec, thinking: t };
   }
 
   private plannerRole(): string {
@@ -111,7 +168,8 @@ export class Pipeline {
       log.dim(`context pack: ~${pack.tokens} tokens, ${pack.files.length} files in full`);
       this.sharedCtx = render("shared-context", {
         context: pack.text,
-        spec: JSON.stringify(spec, null, 2),
+        request: originalRequest(spec),
+        spec: specJson(spec),
         verify: this.defaultVerify.join("\n") || "(none detected)",
       });
     }
@@ -144,6 +202,7 @@ export class Pipeline {
     for (const r of spec.requirements) log.info(`  • ${r}`);
     for (const a of spec.assumptions) log.info(color.yellow(`  ~ assume: ${a}`));
     log.info(`route: ${color.bold(spec.route)} ${color.dim(spec.route_reason)}`);
+    spec.original_request = request;
     writeJson(this.runDir, "spec.json", spec);
     return spec;
   }
@@ -159,7 +218,9 @@ export class Pipeline {
         ? "This task is HARD. Give code-level guidance (signatures, key logic) for every risky step and mark genuinely hard steps difficulty \"high\"."
         : "";
       const shape = "A plan object {summary, steps[], final_verify[], risks[]} or {need_files: string[]}.";
-      let reply = await this.callJson(PlannerReply, "planner", "plan", this.cfg.planner, {
+      // Hard tasks get the planner's full configured thinking; standard ones a lighter level.
+      const planSpec = await this.light(this.cfg.planner, spec.route === "hard" ? undefined : this.cfg.policy.thinking.plan_standard);
+      let reply = await this.callJson(PlannerReply, "planner", "plan", planSpec, {
         systemAppend: this.plannerRole(),
         prompt: render("plan", { shared: this.shared(spec), hard_note }),
         tools: "none",
@@ -169,7 +230,7 @@ export class Pipeline {
         this.sharedCtx =
           this.shared(spec) + "\n\n# ADDITIONAL FILES (requested by planner)\n" +
           readFilesBlock(this.cwd, reply.need_files, Math.floor(this.cfg.budgets.context_pack_tokens / 2));
-        reply = await this.callJson(PlannerReply, "planner", "plan", this.cfg.planner, {
+        reply = await this.callJson(PlannerReply, "planner", "plan", planSpec, {
           systemAppend: this.plannerRole(),
           prompt: render("plan", { shared: this.sharedCtx, hard_note }) + "\n\n(You already received the extra files; reply with the plan now.)",
           tools: "none",
@@ -187,7 +248,7 @@ export class Pipeline {
   private async executabilityCheck(spec: TaskSpec, plan: Plan): Promise<Plan> {
     log.phase("Executability check (executor reviews the plan)");
     const check = await this.callJson(CheckReply, "executor", "check", this.cfg.executor, {
-      prompt: render("check", { spec: JSON.stringify(spec, null, 2), plan: JSON.stringify(plan, null, 2) }),
+      prompt: render("check", { spec: specJson(spec), plan: JSON.stringify(plan, null, 2) }),
       tools: "none",
       lean: true,
     }, '{"questions": [{"step": string, "question": string}]}');
@@ -195,22 +256,19 @@ export class Pipeline {
       log.ok("no questions; plan is clear to the executor");
       return plan;
     }
-    for (const q of check.questions) log.info(`${q.step}: ${q.question}`);
-    const ans = await this.callJson(CheckAnswers, "planner", "check", this.cfg.planner, {
+    const questions = check.questions.map((q, i) => ({ id: `q${i + 1}`, ...q }));
+    for (const q of questions) log.info(`${q.id} (${q.step}): ${q.question}`);
+    const ans = await this.callJson(CheckAnswers, "planner", "check", await this.light(this.cfg.planner, this.cfg.policy.thinking.answer), {
       systemAppend: this.plannerRole(),
       prompt: render("answer", {
         shared: this.shared(spec),
         plan: JSON.stringify(plan, null, 2),
-        questions: JSON.stringify(check.questions, null, 2),
+        questions: JSON.stringify(questions, null, 2),
       }),
       tools: "none",
-    }, '{"answers": [{"step": string, "answer": string}]}');
-    for (const a of ans.answers) {
-      const s = plan.steps.find((x) => x.id === a.step) ?? plan.steps[0]!;
-      const q = check.questions.find((x) => x.step === a.step)?.question;
-      s.notes.push(q ? `Q: ${q}\nA: ${a.answer}` : a.answer);
-    }
-    log.ok(`planner answered ${ans.answers.length} question(s); answers attached to steps`);
+    }, '{"answers": [{"id": "q1", "answer": string}]}');
+    attachAnswers(plan, questions, ans.answers);
+    log.ok(`planner answered ${ans.answers.length}/${questions.length} question(s); answers attached to steps`);
     return plan;
   }
 
@@ -236,10 +294,27 @@ export class Pipeline {
       if (this.cfg.policy.require_clean_tree && !git.isClean(this.cwd)) {
         throw new Error("Working tree has uncommitted changes. Commit or stash them first (or set policy.require_clean_tree: false).");
       }
-      this.meta.base = git.headSha(this.cwd);
-      this.meta.baseBranch = git.currentBranch(this.cwd);
+      const current = git.currentBranch(this.cwd);
+      // Re-running `silica exec` on a run that already made a branch: keep the old one (it may
+      // hold useful partial work) and start a fresh, uniquely named branch from the current HEAD.
+      const prev = this.meta.previousBranches ?? [];
+      if (this.meta.branch && git.branchExists(this.cwd, this.meta.branch) && !prev.includes(this.meta.branch)) {
+        this.meta.previousBranches = [...prev, this.meta.branch];
+      }
+      const runBranches = [...(this.meta.previousBranches ?? []), ...(this.meta.branch ? [this.meta.branch] : [])];
+      const onOwnBranch = current !== undefined && runBranches.includes(current);
+      if (onOwnBranch && this.meta.base) {
+        // Building on a previous attempt: keep the ORIGINAL starting point, so the review diff covers
+        // everything and `undo` returns to where the user actually started (never to a run branch).
+        log.warn(`you are on this run's previous branch ${current}; the new attempt builds on top of it`);
+      } else {
+        this.meta.base = git.headSha(this.cwd);
+        this.meta.baseBranch = current; // undefined on a detached HEAD: `base` (a sha) is used instead
+        if (!current) log.dim(`detached HEAD at ${this.meta.base?.slice(0, 8) ?? "(no commits)"}`);
+      }
+      this.meta.branch = undefined;
       if (this.cfg.policy.git_branch && this.meta.base) {
-        const branch = `silica/${slugify(spec.goal, 30)}-${this.meta.id.slice(-4)}`;
+        const branch = git.uniqueBranchName(this.cwd, `silica/${slugify(spec.goal, 30)}-${this.meta.id.slice(-4)}`);
         git.createBranch(this.cwd, branch);
         this.meta.branch = branch;
         log.dim(`working on branch ${branch}`);
@@ -258,11 +333,14 @@ export class Pipeline {
     const finalCmds = [...new Set([...plan.final_verify, ...this.defaultVerify])];
     if (!(await this.finalVerify(finalCmds, spec, done))) return false;
 
-    // Strong-model review of the diff.
-    const reviewOn = this.cfg.policy.final_review === "always" ||
-      (this.cfg.policy.final_review === "auto" && spec.route !== "trivial");
+    // Strong-model review of the diff against the SPEC. Passing tests don't replace it: the executor
+    // writes those tests itself, so they agree with its own misreadings (measured: a run passed its
+    // own tests but failed 4/6 hidden ones on exact messages and id formats). Standard tasks get a
+    // light-thinking review (see review()); hard ones the full level.
+    const policy = this.cfg.policy.final_review;
+    const reviewOn = policy === "always" || (policy === "auto" && spec.route !== "trivial");
     if (reviewOn && this.gitOn) {
-      const fixes = await this.review(spec, finalCmds);
+      const fixes = await this.review(spec, finalCmds, plan.steps.map((s) => s.id));
       if (fixes.length) {
         for (const f of fixes) if (!(await this.runStep(f, spec, done))) return false;
         if (!(await this.finalVerify(finalCmds, spec, done, false))) return false;
@@ -280,6 +358,7 @@ export class Pipeline {
       return true;
     }
     log.warn("final verification failed");
+    this.escalated = true;
     if (!allowFix) {
       log.err(formatFailures(v.failures).slice(0, 2000));
       return false;
@@ -296,17 +375,20 @@ export class Pipeline {
     return this.runStep(fix, spec, done);
   }
 
-  private async review(spec: TaskSpec, cmds: string[]): Promise<Step[]> {
+  private async review(spec: TaskSpec, cmds: string[], planIds: string[]): Promise<Step[]> {
     log.phase("Final review (strong model reviews the diff)");
     const diff = git.diffSince(this.cwd, this.meta.base, 120_000);
     if (!diff.trim()) {
       log.warn("empty diff; nothing to review");
       return [];
     }
-    const reviewer = reviewerOf(this.cfg);
+    // Full thinking for hard tasks or when something already went wrong; otherwise a light review.
+    const deep = spec.route === "hard" || this.escalated;
+    const reviewer = await this.light(reviewerOf(this.cfg), deep ? undefined : this.cfg.policy.thinking.review);
     const r = await this.callJson(ReviewReply, "reviewer", "review", reviewer, {
       prompt: render("review", {
-        spec: JSON.stringify(spec, null, 2),
+        request: originalRequest(spec),
+        spec: specJson(spec),
         verify: cmds.length ? `PASSED: ${cmds.join(" && ")}` : "no verify commands configured",
         diff,
       }),
@@ -317,7 +399,24 @@ export class Pipeline {
       return [];
     }
     log.warn(`changes requested: ${r.summary}`);
-    return r.fixes.map((f, i) => ({ ...f, id: f.id || `f${i + 1}` }));
+    return normalizeFixes(r.fixes, planIds);
+  }
+
+  /**
+   * Current contents of the files a step reads or modifies, put straight into its prompt. Each
+   * step is a fresh executor session; without this it spends turns (each re-sending the whole
+   * conversation) re-discovering and re-reading files the plan already names. Re-read on every
+   * attempt so retries see the previous attempt's edits.
+   */
+  private inlineFiles(step: Step): string {
+    const budget = this.cfg.policy.inline_files_tokens;
+    const paths = [...new Set([...step.files.modify, ...step.files.read])];
+    if (budget <= 0 || !paths.length) return "";
+    return (
+      "# CURRENT CONTENTS OF THE STEP'S FILES\n" +
+      "Already up to date: don't spend tool calls re-reading them unless your edit tool requires it.\n\n" +
+      readFilesBlock(this.cwd, paths, budget)
+    );
   }
 
   /** Execute one step with retries and the escalation ladder. */
@@ -368,6 +467,8 @@ export class Pipeline {
             goal: spec.goal,
             done: done.length ? done.map((d) => "- " + d).join("\n") : "(none)",
             step: JSON.stringify(current, null, 2),
+            requirements: specRequirements(spec),
+            files: this.inlineFiles(current),
             retry,
           }),
           tools: "edit",
@@ -389,7 +490,9 @@ export class Pipeline {
 
       const status = parseStatus(res.finalText);
       if (res.killedReason) {
-        failure = `The run was stopped (${res.killedReason}) before finishing. Be more direct: fewer exploratory tool calls.`;
+        failure = res.killedReason === "stalled"
+          ? "The previous attempt got no response from the model provider (stalled) and was stopped. Continue the step."
+          : `The run was stopped (${res.killedReason}) before finishing. Be more direct: fewer exploratory tool calls.`;
         log.warn(failure);
         continue;
       }
@@ -407,6 +510,7 @@ export class Pipeline {
         continue;
       }
       if (v.ran.length) log.ok(`verified: ${v.ran.join(" && ")}`);
+      if (i > 0) this.escalated = true;
       const summary = status.text || current.title;
       log.ok(summary);
       done.push(`${step.id} ${current.title}: ${summary}`);
@@ -437,12 +541,66 @@ export class Pipeline {
   }
 
   static loadSaved(dir: string): { spec: TaskSpec; plan: Plan; meta: RunMeta } {
-    return {
-      spec: TaskSpec.parse(readJson(dir, "spec.json")),
-      plan: normalizePlan(Plan.parse(readJson(dir, "plan.json"))),
-      meta: readJson<RunMeta>(dir, "run.json"),
-    };
+    const meta = readJson<RunMeta>(dir, "run.json");
+    const spec = TaskSpec.parse(readJson(dir, "spec.json"));
+    if (!spec.original_request) spec.original_request = meta.request; // runs saved before the field existed
+    return { spec, plan: normalizePlan(Plan.parse(readJson(dir, "plan.json"))), meta };
   }
+}
+
+export const NO_TOOLS_NOTE =
+  "You have NO tools in this conversation: you cannot read files, list directories or run commands. " +
+  "Everything you need is in the message. Answer directly in text, in the requested format.";
+const TOOL_RETRY_NOTE =
+  "IMPORTANT: your previous reply tried to call a tool. Tools are not available here. " +
+  "Do not request files or commands. Reply now with ONLY the requested JSON, using the information above.";
+
+/** Tool-call markup emitted as plain text (DeepSeek DSML, XML-style invokes, OpenAI-style JSON calls…). */
+export function looksLikeToolCall(text: string): boolean {
+  return /DSML|<\s*\/?\s*(tool_call|function_call|invoke|function_calls)\b|<\|tool_call|"tool_calls"\s*:|^\s*<tool_use>/im.test(text);
+}
+
+/**
+ * A structured answer is only usable if the run finished on its own. Text from a run that was
+ * killed (timeout / tool budget) is truncated: "repairing" it would invent the missing part.
+ */
+function complete(res: RunResult, spec: ModelSpec): RunResult {
+  if (res.killedReason === "stalled") {
+    // The provider went silent: like an empty answer, worth one retry.
+    throw new EmptyAnswerError(`${formatSpec(spec)} stopped responding (no output for the idle timeout)`);
+  }
+  if (res.killedReason) {
+    throw new HarnessError(`${formatSpec(spec)} was stopped (${res.killedReason}) before finishing its answer`);
+  }
+  if (!res.finalText.trim()) throw new EmptyAnswerError(`${formatSpec(spec)} returned an empty answer`);
+  return res;
+}
+
+/** The user's own words for prompts; falls back to the goal for specs without one. */
+export function originalRequest(spec: TaskSpec): string {
+  return spec.original_request.trim() || spec.goal;
+}
+
+/** The polished spec for prompts, without the verbatim request (shown separately, once). */
+export function specJson(spec: TaskSpec): string {
+  const { original_request: _omit, ...rest } = spec;
+  return JSON.stringify(rest, null, 2);
+}
+
+/**
+ * The spec's binding details for the executor. Plans paraphrase (more so at low thinking), and a
+ * paraphrase loses exact strings: an id format, an error message. The executor gets them verbatim.
+ */
+export function specRequirements(spec: TaskSpec): string {
+  const list = (title: string, xs: string[]) => (xs.length ? `${title}:\n${xs.map((x) => "- " + x).join("\n")}` : "");
+  return [
+    spec.original_request && `The user's original request, verbatim (wins over any paraphrase below or in your step):\n<<<\n${spec.original_request.trim()}\n>>>`,
+    list("Requirements", spec.requirements),
+    list("Acceptance", spec.acceptance),
+    list("Out of scope", spec.non_goals),
+    list("Assumptions", spec.assumptions),
+    list("Clarifications", spec.clarifications.map((c) => `${c.q} → ${c.a}`)),
+  ].filter(Boolean).join("\n\n") || "(see the step)";
 }
 
 export function parseStatus(text: string): { kind: "done" | "blocked" | "unknown"; text: string } {
@@ -473,6 +631,34 @@ export function trivialPlan(spec: TaskSpec, verify: string[]): Plan {
       verify,
     }],
   });
+}
+
+/**
+ * Pair each answer with its question by id (falling back to position when the model drops ids)
+ * and attach "Q/A" notes to the question's step.
+ */
+export function attachAnswers(
+  plan: Plan,
+  questions: Array<{ id: string; step: string; question: string }>,
+  answers: Array<{ id?: string; step?: string; answer: string }>,
+): void {
+  answers.forEach((a, i) => {
+    const q = (a.id && questions.find((x) => x.id === a.id)) || (!a.id ? questions[i] : undefined);
+    const stepId = q?.step ?? a.step;
+    const s = plan.steps.find((x) => x.id === stepId) ?? plan.steps[0]!;
+    s.notes.push(q ? `Q: ${q.question}\nA: ${a.answer}` : a.answer);
+  });
+}
+
+/** Review fixes get the same id/dependency/order normalization as plans, and never reuse a plan step id. */
+export function normalizeFixes(fixes: Step[], planIds: string[]): Step[] {
+  const taken = new Set(planIds);
+  const renamed = fixes.map((f, i) => {
+    const id = !f.id || taken.has(f.id) ? `review-f${i + 1}` : f.id;
+    taken.add(id);
+    return { ...f, id, depends_on: f.depends_on.filter((d) => d !== id) };
+  });
+  return normalizePlan({ summary: "review fixes", steps: renamed, final_verify: [], risks: [] }).steps;
 }
 
 /** Unique ids, valid dependencies, dependency order. */

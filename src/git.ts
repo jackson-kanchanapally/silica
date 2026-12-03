@@ -16,8 +16,28 @@ export function isClean(cwd: string): boolean {
   return git(cwd, ["status", "--porcelain", "--", ".", EXCLUDE]) === "";
 }
 
-export function currentBranch(cwd: string): string {
-  return git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+/** Current branch name, or undefined on a detached HEAD (or an unborn repo). */
+export function currentBranch(cwd: string): string | undefined {
+  try {
+    return git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) || undefined;
+  } catch {
+    return undefined; // detached HEAD
+  }
+}
+
+export function branchExists(cwd: string, name: string): boolean {
+  try {
+    git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${name}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** `name`, or `name-2`, `name-3`… whichever doesn't exist yet. */
+export function uniqueBranchName(cwd: string, name: string): string {
+  if (!branchExists(cwd, name)) return name;
+  for (let i = 2; ; i++) if (!branchExists(cwd, `${name}-${i}`)) return `${name}-${i}`;
 }
 
 export function headSha(cwd: string): string | undefined {
@@ -65,8 +85,46 @@ export function uncommittedDiff(cwd: string, maxChars: number): string {
   return diffSince(cwd, "HEAD", maxChars);
 }
 
-export function checkoutAndDelete(cwd: string, baseBranch: string, branch: string): void {
-  git(cwd, ["reset", "--hard", "-q"]);
-  git(cwd, ["checkout", "-q", baseBranch]);
+/**
+ * Where `undo` should take the user: the branch they started from, unless that is one of the
+ * run's own branches (which are about to be deleted) or no longer exists, in which case the exact
+ * starting commit (detached). Undefined if nothing usable was recorded.
+ */
+export function undoTarget(cwd: string, runBranches: string[], baseBranch?: string, base?: string): string | undefined {
+  if (baseBranch && !runBranches.includes(baseBranch) && branchExists(cwd, baseBranch)) return baseBranch;
+  return base;
+}
+
+/**
+ * Delete all of a run's branches. The branch the user is standing on goes last, so every other
+ * deletion is a plain `branch -D` and we only move HEAD once, to `target`.
+ */
+export function undoAll(cwd: string, branches: string[], target: string): Array<UndoResult & { branch: string }> {
+  if (branches.includes(target)) throw new Error(`refusing to undo: target ${target} is one of the run's branches`);
+  const current = currentBranch(cwd);
+  const ordered = [...branches.filter((b) => b !== current), ...branches.filter((b) => b === current)];
+  return ordered.map((b) => ({ branch: b, ...undoBranch(cwd, b, target) }));
+}
+
+export interface UndoResult {
+  deleted: boolean;
+  /** Where HEAD was moved to, if we had to leave the deleted branch. */
+  movedTo?: string;
+}
+
+/**
+ * Delete a run's branch. Only discards uncommitted changes when they are ON that branch
+ * (i.e. leftovers from the run); if the user is elsewhere, their checkout is never touched.
+ * `target` (branch name or commit sha) is where to go if we're standing on the branch.
+ */
+export function undoBranch(cwd: string, branch: string, target: string): UndoResult {
+  if (!branchExists(cwd, branch)) return { deleted: false };
+  if (currentBranch(cwd) === branch) {
+    git(cwd, ["reset", "--hard", "-q"]);
+    git(cwd, ["checkout", "-q", target]); // a sha → detached HEAD, which is where the run started
+    git(cwd, ["branch", "-D", branch]);
+    return { deleted: true, movedTo: target };
+  }
   git(cwd, ["branch", "-D", branch]);
+  return { deleted: true };
 }

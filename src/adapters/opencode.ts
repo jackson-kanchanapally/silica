@@ -1,5 +1,5 @@
 import type { RunEvent, RunRequest } from "../types.js";
-import { commonFatal, summarize, type Adapter, type ParseState } from "./runner.js";
+import { commonFatal, summarize, useStdin, type Adapter, type ParseState } from "./runner.js";
 
 /**
  * opencode adapter.
@@ -46,12 +46,11 @@ export const opencodeAdapter: Adapter = {
     if (req.spec.thinking && req.spec.thinking !== "off") args.push("--variant", req.spec.thinking);
     if (req.lean) args.push("--pure");
     const prompt = req.systemAppend ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt;
+    const env = { OPENCODE_CONFIG_CONTENT: opencodeConfigContent(process.env.OPENCODE_CONFIG_CONTENT) };
+    // `opencode run` reads the message from stdin when it is piped (verified on 1.19.0).
+    if (useStdin(prompt)) return { cmd: "opencode", args, env, stdin: prompt };
     args.push("--", prompt);
-    return {
-      cmd: "opencode",
-      args,
-      env: { OPENCODE_CONFIG_CONTENT: opencodeConfigContent(process.env.OPENCODE_CONFIG_CONTENT) },
-    };
+    return { cmd: "opencode", args, env };
   },
 
   parse(line: unknown, _state: ParseState): RunEvent[] {

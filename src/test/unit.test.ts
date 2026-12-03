@@ -6,9 +6,9 @@ import { piAdapter } from "../adapters/pi.js";
 import type { Adapter, ParseState } from "../adapters/runner.js";
 import { parseModelSpec } from "../config.js";
 import { extractJson, parseWith } from "../json.js";
-import { normalizePlan, parseStatus, trivialPlan } from "../pipeline.js";
+import { attachAnswers, looksLikeToolCall, normalizeFixes, normalizePlan, parseStatus, trivialPlan } from "../pipeline.js";
 import { render } from "../prompts.js";
-import { Plan, TaskSpec } from "../schemas.js";
+import { Plan, Step, TaskSpec } from "../schemas.js";
 import type { RunEvent } from "../types.js";
 import { isDangerous, trimOutput } from "../verify.js";
 
@@ -135,4 +135,57 @@ test("verify safety + trimming", () => {
 test("render does not re-expand substituted values", () => {
   const s = render("execute", { goal: "{{step}}", done: "-", step: "S", retry: "" });
   assert.match(s, /\{\{step\}\}/);
+});
+
+test("attachAnswers pairs answers by question id, even with several questions on one step", () => {
+  const plan = Plan.parse({ summary: "x", steps: [{ id: "s1", title: "a", instructions: "" }, { id: "s2", title: "b", instructions: "" }] });
+  const qs = [
+    { id: "q1", step: "s1", question: "Which encoding?" },
+    { id: "q2", step: "s1", question: "Trailing newline?" },
+    { id: "q3", step: "s2", question: "Which port?" },
+  ];
+  attachAnswers(plan, qs, [{ id: "q2", answer: "yes" }, { id: "q3", answer: "8080" }, { id: "q1", answer: "UTF-8" }]);
+  assert.deepEqual(plan.steps[0]!.notes, ["Q: Trailing newline?\nA: yes", "Q: Which encoding?\nA: UTF-8"]);
+  assert.deepEqual(plan.steps[1]!.notes, ["Q: Which port?\nA: 8080"]);
+  // Model dropped the ids → fall back to position.
+  const p2 = Plan.parse({ summary: "x", steps: [{ id: "s1", title: "a", instructions: "" }, { id: "s2", title: "b", instructions: "" }] });
+  attachAnswers(p2, qs, [{ answer: "A1" }, { answer: "A2" }, { answer: "A3" }]);
+  assert.deepEqual(p2.steps[1]!.notes, ["Q: Which port?\nA: A3"]);
+});
+
+test("normalizeFixes: no collisions with plan ids or each other, dependency order kept", () => {
+  const mk = (id: string, deps: string[] = []) => Step.parse({ id, title: id, instructions: "", depends_on: deps });
+  const fixes = normalizeFixes([mk("s1"), mk("s1"), mk("x", ["s1"]), mk("")], ["s1", "s2"]);
+  const ids = fixes.map((f) => f.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(!ids.includes("s1") && !ids.includes("s2"));
+  assert.deepEqual(ids.sort(), ["review-f1", "review-f2", "review-f4", "x"]);
+  assert.deepEqual(fixes.find((f) => f.id === "x")!.depends_on, []); // "s1" no longer refers to a fix
+});
+
+test("looksLikeToolCall recognizes tool-call markup but not normal JSON answers", () => {
+  assert.ok(looksLikeToolCall('<｜｜DSML｜｜ invoke name="bash">'));
+  assert.ok(looksLikeToolCall('<tool_call>{"name":"read"}</tool_call>'));
+  assert.ok(looksLikeToolCall('<invoke name="read_file">'));
+  assert.ok(looksLikeToolCall('{"tool_calls": [{"id": "1"}]}'));
+  assert.ok(!looksLikeToolCall('```json\n{"goal": "invoke the tool_call handler"}\n```'));
+  assert.ok(!looksLikeToolCall("DONE: added invoke() helper"));
+});
+
+test("commonFatal treats out-of-credit responses as fatal (real DeepSeek 402 text)", async () => {
+  const { commonFatal } = await import("../adapters/runner.js");
+  assert.ok(commonFatal('402: {"message":"Insufficient Balance","type":"unknown_error"}'));
+  assert.ok(commonFatal("Error: insufficient_funds"));
+  assert.equal(commonFatal("model answered normally"), undefined);
+  // Note: a bare "402" anywhere in a harness *error* line counts as fatal. That's acceptable because
+  // commonFatal only ever sees harness stderr / in-stream provider errors, never test output.
+});
+
+test("sameModel ignores the thinking level (adaptive thinking runs one model at several levels)", async () => {
+  const { sameModel } = await import("../config.js");
+  assert.ok(sameModel("pi:openai-codex/gpt-5.6-terra:minimal", "pi:openai-codex/gpt-5.6-terra:xhigh"));
+  assert.ok(sameModel("pi:a/b", "pi:a/b:high"));
+  assert.ok(sameModel("opencode:ollama/qwen3:8b", "opencode:ollama/qwen3:8b:low")); // colon inside the model name
+  assert.ok(!sameModel("pi:a/b:high", "pi:a/c:high"));
+  assert.ok(!sameModel("pi:a/b", "opencode:a/b"));
 });

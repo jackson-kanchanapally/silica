@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.js";
-import { formatSpec } from "./config.js";
+import { formatSpec, sameModel } from "./config.js";
 import { addUsage, emptyUsage, type ModelSpec, type Phase, type Role, type Usage } from "./types.js";
 
 export interface LedgerRecord {
@@ -58,7 +58,7 @@ export class Ledger {
     const modelId = spec.split(":").slice(1).join(":").replace(/:(off|minimal|low|medium|high|xhigh|max)$/, "");
     const table = this.priceFor(modelId);
     if (table) return table;
-    const recs = this.records.filter((r) => r.model === spec);
+    const recs = this.records.filter((r) => sameModel(r.model, spec));
     const u = recs.reduce((a, r) => addUsage(a, r.usage), emptyUsage());
     if (u.costInput === undefined || u.costOutput === undefined || !u.input || !u.output) return undefined;
     const input = u.costInput / u.input;
@@ -107,7 +107,7 @@ export function formatReport(records: LedgerRecord[], plannerSpec: string, ledge
   // Rough "strong model did the execution itself" estimate.
   const rates = ledger?.ratesFor(plannerSpec);
   const execUsage = records
-    .filter((r) => r.phase === "execute" && r.model !== plannerSpec)
+    .filter((r) => r.phase === "execute" && !sameModel(r.model, plannerSpec))
     .reduce((a, r) => addUsage(a, r.usage), emptyUsage());
   if (rates && execUsage.input + execUsage.output > 0) {
     const est = priceUsage(execUsage, rates);
@@ -118,7 +118,7 @@ export function formatReport(records: LedgerRecord[], plannerSpec: string, ledge
         `(${pct >= 0 ? pct + "% saved" : -pct + "% MORE spent"}). Same transcript size assumed; use \`silica bench\` for real comparisons.`,
     );
   } else if (execUsage.input + execUsage.output > 0) {
-    const plannerUsed = records.some((r) => r.model === plannerSpec);
+    const plannerUsed = records.some((r) => sameModel(r.model, plannerSpec));
     lines.push("");
     lines.push(
       plannerUsed
