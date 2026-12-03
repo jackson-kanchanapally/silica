@@ -1,7 +1,7 @@
 import type { z } from "zod";
 import { adapters, runAdapter } from "./adapters/index.js";
 import { capThinking, formatSpec, reviewerOf, type Config } from "./config.js";
-import { buildContextPack, compactFileList, detectVerify, isGitRepo, listFiles, readFilesBlock } from "./context.js";
+import { buildContextPack, compactFileList, detectFastVerify, detectVerify, isGitRepo, listFiles, readFilesBlock } from "./context.js";
 import * as git from "./git.js";
 import { parseWith } from "./json.js";
 import { formatReport, Ledger } from "./ledger.js";
@@ -14,7 +14,9 @@ import {
 import type { ModelSpec, Phase, Role, RunRequest, RunResult } from "./types.js";
 import { color, confirm, interactive, log, ask } from "./ui.js";
 import { formatFailures, isDangerous, runVerify } from "./verify.js";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { completionProblem, validatePlan } from "./checks.js";
 
 export class BudgetExceeded extends Error {}
 export class HarnessError extends Error {}
@@ -30,6 +32,9 @@ export class Pipeline {
   private sharedCtx?: string;
   private defaultVerify: string[];
   private gitOn: boolean;
+  /** Fast check for steps whose plan gave no verify commands (see baselineStepVerify). */
+  private stepVerify: string[] = [];
+  private checked = new WeakSet<Plan>();
 
   constructor(
     readonly cwd: string,
@@ -188,6 +193,7 @@ export class Pipeline {
         if ("need_files" in reply) throw new Error("Planner asked for files twice; aborting.");
       }
       plan = normalizePlan(reply);
+      this.checkPlan(plan);
       // A short plan of easy steps rarely leaves real questions, and the answer round costs a planner call
       // that re-reads the whole context pack.
       const simple = plan.steps.length <= 2 && plan.steps.every((s) => s.difficulty === "low");
@@ -195,6 +201,28 @@ export class Pipeline {
     }
     writeJson(this.runDir, "plan.json", plan);
     return plan;
+  }
+
+  /** Repair what can be repaired deterministically in a plan (paths, impossible verify commands); log the rest. */
+  private checkPlan(plan: Plan): void {
+    this.checked.add(plan);
+    for (const w of validatePlan(plan, this.cwd, listFiles(this.cwd))) log.warn(`plan check: ${w}`);
+  }
+
+  /**
+   * The fast check used after steps without verify commands, kept only if it passes on the untouched
+   * code: otherwise every step would "fail" on errors Silica didn't cause.
+   */
+  private async baselineStepVerify(): Promise<string[]> {
+    const cmds = (this.cfg.step_verify ?? detectFastVerify(this.cwd)).filter((c) => !isDangerous(c));
+    if (!cmds.length) return [];
+    const v = await runVerify(cmds, this.cwd);
+    if (v.ok) {
+      log.dim(`fast check after steps without verify commands: ${cmds.join(" && ")}`);
+      return cmds;
+    }
+    log.warn(`fast check already fails before any change, so it is not used: ${v.failures.map((f) => f.cmd).join(", ")}`);
+    return [];
   }
 
   private async executabilityCheck(spec: TaskSpec, plan: Plan): Promise<Plan> {
@@ -260,6 +288,8 @@ export class Pipeline {
       log.warn("not a git repository: no checkpoints, no `silica undo`, and no diff for the final review");
     }
     this.saveMeta("executing");
+    if (!this.checked.has(plan)) this.checkPlan(plan); // a saved plan may have been hand-edited
+    this.stepVerify = await this.baselineStepVerify();
 
     const done: string[] = [];
     for (const step of plan.steps) {
@@ -329,7 +359,9 @@ export class Pipeline {
       return [];
     }
     log.warn(`changes requested: ${r.summary}`);
-    return r.fixes.map((f, i) => ({ ...f, id: f.id || `f${i + 1}` }));
+    const fixes = r.fixes.map((f, i) => ({ ...f, id: f.id || `f${i + 1}` }));
+    this.checkPlan({ summary: "", steps: fixes, final_verify: [], risks: [] });
+    return fixes;
   }
 
   /** Execute one step with retries and the escalation ladder. */
@@ -361,6 +393,7 @@ export class Pipeline {
             tools: "none",
           }, "A single Step object.");
           current = { ...amended, id: step.id };
+          this.checkPlan({ summary: "", steps: [current], final_verify: [], risks: [] });
         } catch (e) {
           if (e instanceof BudgetExceeded) throw e;
           log.warn(`amend failed: ${(e as Error).message}`);
@@ -412,7 +445,17 @@ export class Pipeline {
         while (i + 1 < ladder.length && !ladder[i + 1]!.amend && ladder[i + 1]!.spec === rung.spec) i++;
         continue;
       }
-      const v = await runVerify(current.verify, this.cwd);
+      // Never accept a step on the model's word alone: the step's own checks, else the fast check.
+      const problem = completionProblem(current, {
+        changed: this.gitOn ? git.hasChanges(this.cwd) : undefined,
+        exists: (f) => existsSync(join(this.cwd, f)),
+      });
+      if (problem) {
+        failure = `${status.kind === "done" ? "You reported DONE, but the step is not done. " : ""}${problem}`;
+        log.warn(problem);
+        continue;
+      }
+      const v = await runVerify(current.verify.length ? current.verify : this.stepVerify, this.cwd);
       if (!v.ok) {
         failure = formatFailures(v.failures);
         log.warn(`verify failed: ${v.failures.map((f) => f.cmd).join(", ")}`);

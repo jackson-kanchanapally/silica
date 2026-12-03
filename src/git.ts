@@ -16,6 +16,15 @@ export function isClean(cwd: string): boolean {
   return git(cwd, ["status", "--porcelain", "--", ".", EXCLUDE]) === "";
 }
 
+/** Whether the working tree has uncommitted changes (incl. untracked files), outside .silica/. */
+export function hasChanges(cwd: string): boolean | undefined {
+  try {
+    return !isClean(cwd);
+  } catch {
+    return undefined;
+  }
+}
+
 export function currentBranch(cwd: string): string {
   return git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
 }

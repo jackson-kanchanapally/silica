@@ -67,6 +67,11 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   verify: z.array(z.string()).default([]),
+  /**
+   * Fast check (typecheck/build) run after any step whose plan gave no verify commands.
+   * Auto-detected when unset; [] disables it. Dropped for the run if it already fails before any change.
+   */
+  step_verify: z.array(z.string()).optional(),
   /** Optional price table (USD / 1M tokens) for models whose harness doesn't report cost. */
   prices: z.record(z.string(), PriceSchema).default({}),
 });

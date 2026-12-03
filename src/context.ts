@@ -86,6 +86,28 @@ export function detectVerify(cwd: string): string[] {
   return [];
 }
 
+/**
+ * A fast, local correctness check (typecheck/compile, not the test suite) to run after steps whose plan
+ * gave no verify commands, so a step is never accepted on the model's word alone. Only tools that are
+ * already installed are used: nothing is downloaded.
+ */
+export function detectFastVerify(cwd: string): string[] {
+  const pkgPath = join(cwd, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const scripts: Record<string, string> = JSON.parse(readFileSync(pkgPath, "utf8")).scripts ?? {};
+      const name = ["typecheck", "type-check", "check-types", "tsc", "check"].find((s) => scripts[s]);
+      if (name) return [`npm run -s ${name}`];
+    } catch {}
+    if (existsSync(join(cwd, "tsconfig.json")) && existsSync(join(cwd, "node_modules", "typescript"))) {
+      return ["npx --no-install tsc --noEmit -p ."];
+    }
+  }
+  if (existsSync(join(cwd, "Cargo.toml"))) return ["cargo check -q"];
+  if (existsSync(join(cwd, "go.mod"))) return ["go build ./..."];
+  return [];
+}
+
 const OUTLINE_RE =
   /^\s*(export\s+|pub(\(crate\))?\s+|async\s+)*(function|class|interface|type|enum|def|fn|func|struct|trait|impl|const\s+\w+\s*=\s*(async\s*)?\(|module)\b/;
 

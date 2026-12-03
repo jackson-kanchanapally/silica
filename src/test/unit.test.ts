@@ -288,3 +288,67 @@ test("config: thinking policies default to off/low and accept inherit", async ()
   const i = ConfigSchema.parse({ planner: "pi:a/b", executor: "pi:a/c", policy: { helper_thinking: "inherit" } });
   assert.equal(i.policy.helper_thinking, "inherit");
 });
+
+// ───────────────────────────── accuracy checks ─────────────────────────────
+
+test("missingScripts finds npm/pnpm/yarn scripts that don't exist", async () => {
+  const { missingScripts } = await import("../checks.js");
+  const scripts = { test: "node --test", build: "tsc" };
+  assert.deepEqual(missingScripts("npm run typecheck", scripts), ["typecheck"]);
+  assert.deepEqual(missingScripts("npm run -s build && pnpm run lint", scripts), ["lint"]);
+  assert.deepEqual(missingScripts("npm test", {}), ["test"]);
+  assert.deepEqual(missingScripts("npm test && npx tsc --noEmit", scripts), []);
+  assert.deepEqual(missingScripts("cargo test", scripts), []);
+});
+
+test("validatePlan repairs paths and drops impossible verify commands", async () => {
+  const { validatePlan } = await import("../checks.js");
+  const dir = mkdtempSync(join(tmpdir(), "silica-plan-"));
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test: "x" } }));
+  const files = ["package.json", "src/lib/rate.ts", "src/a/util.ts", "src/b/util.ts", "src/server.ts"];
+  const plan = Plan.parse({
+    summary: "S",
+    steps: [{
+      id: "s1", title: "t", instructions: "i",
+      files: { modify: ["src/rate.ts", "./src/server.ts", "src/util.ts", "src/nowhere.ts"], create: ["src/server.ts", "src/new.ts"] },
+      verify: ["npm run typecheck", "npm test", "git push origin main"],
+    }],
+    final_verify: ["npm run lint", "npm test"],
+  });
+  const warnings = validatePlan(plan, dir, files);
+  const s = plan.steps[0]!;
+  assert.deepEqual(s.files.modify, ["src/lib/rate.ts", "src/server.ts", "src/util.ts", "src/nowhere.ts"]); // unique basename fixed
+  assert.deepEqual(s.files.create, ["src/new.ts"]); // existing file is not "created"
+  assert.deepEqual(s.verify, ["npm test"]);
+  assert.deepEqual(plan.final_verify, ["npm test"]);
+  assert.ok(s.notes.some((n) => n.includes("src/util.ts") && n.includes("src/a/util.ts")), "ambiguous path gets candidates");
+  assert.ok(s.notes.some((n) => n.includes("src/nowhere.ts")));
+  assert.ok(warnings.length >= 5);
+  const again = s.notes.length;
+  validatePlan(plan, dir, files);
+  assert.equal(plan.steps[0]!.notes.length, again, "idempotent: notes not duplicated");
+});
+
+test("completionProblem rejects DONE without the promised edits", async () => {
+  const { completionProblem } = await import("../checks.js");
+  const step = Step.parse({ id: "s1", title: "t", instructions: "i", files: { create: ["a.ts"], modify: ["b.ts"] } });
+  assert.match(completionProblem(step, { changed: true, exists: () => false })!, /a\.ts/);
+  assert.match(completionProblem(step, { changed: false, exists: () => true })!, /No files were changed/);
+  assert.equal(completionProblem(step, { changed: true, exists: () => true }), undefined);
+  assert.equal(completionProblem(step, { changed: undefined, exists: () => true }), undefined); // no git: can't tell
+  const noFiles = Step.parse({ id: "s2", title: "t", instructions: "run it" });
+  assert.equal(completionProblem(noFiles, { changed: false, exists: () => false }), undefined);
+});
+
+test("detectFastVerify prefers a typecheck script, else local tsc, never downloads", async () => {
+  const { detectFastVerify } = await import("../context.js");
+  const a = mkdtempSync(join(tmpdir(), "silica-fast-"));
+  writeFileSync(join(a, "package.json"), JSON.stringify({ scripts: { typecheck: "tsc --noEmit" } }));
+  assert.deepEqual(detectFastVerify(a), ["npm run -s typecheck"]);
+  const b = mkdtempSync(join(tmpdir(), "silica-fast-"));
+  writeFileSync(join(b, "package.json"), "{}");
+  writeFileSync(join(b, "tsconfig.json"), "{}");
+  assert.deepEqual(detectFastVerify(b), [], "typescript not installed locally: no npx download");
+  mkdirSync(join(b, "node_modules", "typescript"), { recursive: true });
+  assert.deepEqual(detectFastVerify(b), ["npx --no-install tsc --noEmit -p ."]);
+});

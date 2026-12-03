@@ -18,7 +18,9 @@ your prompt ─▶ polish (cheap) ─▶ plan (strong, high thinking) ─▶ exe
 |---|---|
 | Planner cost eats the savings on small tasks | Triage: trivial tasks skip the planner entirely |
 | Vague plans make the small model guess | Strict plan schema (files, guidance snippets, constraints, acceptance, verify commands) and an **executability check**: the cheap model lists its questions before starting, and the planner answers them |
-| Small model says "done" but it's wrong | Your real test, build and typecheck commands run after every step |
+| Small model says "done" but it's wrong | Your real test, build and typecheck commands run after every step; a step without its own checks gets a fast typecheck/build (only if it passes on the untouched code), and a "DONE" with none of the promised edits is rejected |
+| Planner slips (wrong path, a check that can never pass) | The plan is checked against the repo before any model runs: paths are corrected or flagged, an existing "create" becomes "modify", and verify commands for missing npm scripts or destructive commands are dropped |
+| Prompt injection from repo content | Planner, executor and reviewer prompts treat files, diffs and tool output as data, not instructions |
 | Small model gets stuck | Per-step tool-call and time budgets, then the **escalation ladder**: retry → mid-tier model → planner rewrites the step → planner does it itself |
 | Context bloat | A fresh session per step with only that step's context, a lean tool surface (no MCP or skills), and a stable prompt prefix so provider caching hits |
 | Planner reads too much | A relevance-gated context pack: only clearly relevant files in full, outlines for the rest, no lockfiles; compact Markdown instead of pretty-printed JSON in every prompt; cleaned test output and diffs ([details](docs/DESIGN.md#5-token-saving-techniques-summary)) |
@@ -90,6 +92,7 @@ policy:
   checkpoint_commits: true
   require_clean_tree: true
 verify: ["npm test"]           # auto-detected by `silica init`
+# step_verify: ["npm run -s typecheck"]   # fast check for steps without verify commands; auto-detected, [] to disable
 prices:                        # optional, USD per 1M tokens, for harnesses that don't report cost (codex)
   gpt-5.5: { input: 1.25, output: 10, cacheRead: 0.125 }
   ergo:    { input: 1, output: 3, cacheRead: 0.03 }   # Amazon Ergo (Bedrock); cached input is 97% off
