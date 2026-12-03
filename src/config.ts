@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { HarnessId, ModelSpec, Thinking } from "./types.js";
 
 const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-const HARNESSES = ["pi", "opencode", "codex"] as const;
+export const HARNESSES = ["pi", "opencode", "codex", "antigravity"] as const;
 
 const ModelSpecSchema = z.object({
   harness: z.enum(HARNESSES),
