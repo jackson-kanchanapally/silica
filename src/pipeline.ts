@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import { adapters, runAdapter } from "./adapters/index.js";
+import { withNoToolsNote } from "./adapters/runner.js";
 import { capThinking, formatSpec, reviewerOf, type Config } from "./config.js";
 import { buildContextPack, compactFileList, detectFastVerify, detectVerify, isGitRepo, listFiles, readFilesBlock } from "./context.js";
 import * as git from "./git.js";
@@ -58,6 +59,7 @@ export class Pipeline {
       adapter,
       {
         ...req,
+        prompt: req.tools === "none" ? withNoToolsNote(req.prompt) : req.prompt,
         // Tool-less calls never need skills, prompt templates, MCP or context files: don't pay to send them.
         lean: req.lean ?? req.tools === "none",
         spec,
@@ -92,22 +94,42 @@ export class Pipeline {
     return res;
   }
 
-  /** Call and parse JSON; on a parse/validation failure, let the cheap executor repair it once. */
+  /**
+   * Call and parse JSON. A reply with no JSON at all is asked for again (nothing to repair); malformed
+   * or schema-invalid JSON is repaired once by the cheap executor.
+   */
   private async callJson<T extends z.ZodTypeAny>(
     schema: T, role: Role, phase: Phase, spec: ModelSpec, req: CallReq, shape: string,
   ): Promise<z.infer<T>> {
-    const res = await this.call(role, phase, spec, req); // throws on empty answers
+    let res = await this.call(role, phase, spec, req); // throws on empty answers
+    try {
+      return parseWith(schema, res.finalText);
+    } catch (first) {
+      if (!/No valid JSON found/.test((first as Error).message)) {
+        return this.repairJson(schema, phase, first as Error, res.finalText, shape);
+      }
+      // No JSON at all (e.g. the model tried to call a tool): there is nothing to repair, so ask again.
+      log.warn(`no JSON in the ${role} reply, asking again`);
+      res = await this.call(role, phase, spec, req);
+    }
     try {
       return parseWith(schema, res.finalText);
     } catch (e) {
-      log.warn(`invalid JSON from ${role}, repairing with executor: ${(e as Error).message.slice(0, 160)}`);
-      const fixed = await this.call("executor", phase, this.helperSpec(), {
-        prompt: render("repair-json", { error: (e as Error).message, shape, text: res.finalText }),
-        tools: "none",
-        lean: true,
-      });
-      return parseWith(schema, fixed.finalText);
+      return this.repairJson(schema, phase, e as Error, res.finalText, shape);
     }
+  }
+
+  /** Let the cheap executor fix malformed JSON (syntax or schema), once. */
+  private async repairJson<T extends z.ZodTypeAny>(
+    schema: T, phase: Phase, err: Error, text: string, shape: string,
+  ): Promise<z.infer<T>> {
+    log.warn(`invalid JSON, repairing with executor: ${err.message.slice(0, 160)}`);
+    const fixed = await this.call("executor", phase, this.helperSpec(), {
+      prompt: render("repair-json", { error: err.message, shape, text }),
+      tools: "none",
+      lean: true,
+    });
+    return parseWith(schema, fixed.finalText);
   }
 
   /** Executor model for small structured calls (polish, check, JSON repair), with thinking capped. */

@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { parseArgs } from "node:util";
 import YAML from "yaml";
 import { adapters, detect, runAdapter } from "./adapters/index.js";
+import { resolveCommand } from "./adapters/spawn.js";
 import { formatSpec, loadConfig, parseModelSpec, type Config, type Overrides } from "./config.js";
 import { detectVerify } from "./context.js";
 import * as git from "./git.js";
@@ -221,7 +222,13 @@ async function init(cwd: string, planner?: string, executor?: string, mid?: stri
   log.info(`verify: ${verify.length ? verify.join(", ") : color.yellow("none detected; add commands under `verify:`")}`);
 }
 
-const execP = promisify(execFile);
+const execFileP = promisify(execFile);
+/** execFile that also works for Windows npm shims (pi.cmd, opencode.cmd). */
+const execP = (cmd: string, args: string[], opts: { timeout: number }) => {
+  const r = resolveCommand(cmd, args);
+  if (!r) return Promise.reject(new Error(`${cmd} not found on PATH`));
+  return execFileP(r.file, r.args, { ...opts, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+};
 
 async function doctor(cwd: string, o: Overrides, ping?: boolean) {
   log.phase("Harnesses");

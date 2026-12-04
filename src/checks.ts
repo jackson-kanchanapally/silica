@@ -71,10 +71,12 @@ export function validatePlan(plan: Plan, cwd: string, files: string[]): string[]
 
   for (const step of plan.steps) {
     const where = `step ${step.id}`;
+    // Files created by earlier steps exist by the time this step runs (steps are in dependency order).
+    const createdEarlier = (p: string) => plan.steps.slice(0, plan.steps.indexOf(step)).some((s) => s.files.create.includes(p));
     for (const kind of ["modify", "read"] as const) {
       step.files[kind] = step.files[kind].map((raw) => {
         const p = norm(raw);
-        if (exists(p)) return p;
+        if (exists(p) || createdEarlier(p)) return p;
         const candidates = byBase.get(baseOf(p)) ?? [];
         if (candidates.length === 1) {
           warnings.push(`${where}: "${p}" not found, using "${candidates[0]}"`);

@@ -7,6 +7,9 @@
 > Harness behaviors found during implementation, which adapters must handle:
 > - **opencode** silently retries provider errors (e.g. free-tier quota) forever. Silica runs it with `--print-logs --log-level ERROR` and kills it on fatal errors.
 > - **pi** reports provider errors inside the stream (`stopReason: "error"`) and still exits 0.
+> - **Models inside a harness still try to use tools when none are offered.** With every opencode tool disabled, DeepSeek printed raw tool-call markup instead of an answer (3 of 3 runs). Every tool-less prompt now starts with a fixed "you have no tools" note (4 of 4 valid), and a reply with no JSON at all is asked for again rather than "repaired".
+> - **opencode's tool schemas dominate small calls.** A one-line prompt cost 6.1k input tokens with the default tools and 1.9k with `tools: {"*": false}`; an executor turn ~10k vs ~5.4k with an allowlist of the 9 tools it needs.
+> - **Windows**: npm installs CLIs as `.cmd` shims, which Node can't spawn without a shell, and cmd.exe can't carry multi-line prompts. Silica follows the shim to the real `.exe` or Node script, passes prompts on stdin (a Windows command line is capped at 32,767 chars), and kills process trees with `taskkill /T`.
 > - Models listed by a harness are not necessarily usable on the account (e.g. ChatGPT-login Codex). `silica doctor --ping` sends a real one-line prompt to each role.
 
 ## 1. What it is

@@ -244,14 +244,18 @@ test("truncateDiff cuts at a file boundary and names what was dropped", () => {
   assert.match(t, /not shown: two\.ts, three\.ts/);
 });
 
-test("tool-less calls: pi skips context files, codex is told not to explore", () => {
+test("tool-less calls: pi skips context files; every harness gets the no-tools note once", async () => {
+  const { withNoToolsNote, NO_TOOLS_NOTE } = await import("../adapters/runner.js");
   const base = { prompt: "P", cwd: ".", timeoutMs: 1 } as const;
   const none = piAdapter.build({ ...base, spec: { harness: "pi", model: "a/b" }, tools: "none" }).args;
   const edit = piAdapter.build({ ...base, spec: { harness: "pi", model: "a/b" }, tools: "edit" }).args;
   assert.ok(none.includes("--no-context-files") && !edit.includes("--no-context-files"));
-  const cx = codexAdapter.build({ ...base, spec: { harness: "codex", model: "gpt" }, tools: "none" }).args.at(-1)!;
-  assert.match(cx, /^Answer directly from the information in this prompt/);
-  assert.equal(codexAdapter.build({ ...base, spec: { harness: "codex", model: "gpt" }, tools: "edit" }).args.at(-1), "P");
+  assert.equal(withNoToolsNote("P"), `${NO_TOOLS_NOTE}\n\nP`);
+  // The pipeline adds the note; adapters must not add a second one.
+  const promptOf = (c: { args: string[]; stdin?: string }) => c.stdin ?? c.args.at(-1)!; // stdin on Windows
+  const noted = withNoToolsNote("P");
+  assert.equal(promptOf(codexAdapter.build({ ...base, prompt: noted, spec: { harness: "codex", model: "gpt" }, tools: "none" })), noted);
+  assert.equal(promptOf(codexAdapter.build({ ...base, spec: { harness: "codex", model: "gpt" }, tools: "edit" })), "P");
 });
 
 test("diffSince leaves lockfiles out of the model-facing diff", async () => {
@@ -351,4 +355,56 @@ test("detectFastVerify prefers a typecheck script, else local tsc, never downloa
   assert.deepEqual(detectFastVerify(b), [], "typescript not installed locally: no npx download");
   mkdirSync(join(b, "node_modules", "typescript"), { recursive: true });
   assert.deepEqual(detectFastVerify(b), ["npx --no-install tsc --noEmit -p ."]);
+});
+
+// ───────────────────────────── Windows support ─────────────────────────────
+
+test("resolveCommand follows npm .cmd shims to the .exe or node script they start", async () => {
+  const { resolveCommand } = await import("../adapters/spawn.js");
+  const bin = mkdtempSync(join(tmpdir(), "silica-bin-"));
+  mkdirSync(join(bin, "node_modules", "oc", "bin"), { recursive: true });
+  writeFileSync(join(bin, "node_modules", "oc", "bin", "opencode.exe"), "");
+  writeFileSync(join(bin, "opencode.cmd"), '@ECHO off\r\nSETLOCAL\r\n"%dp0%\\node_modules\\oc\\bin\\opencode.exe"   %*\r\n');
+  writeFileSync(join(bin, "codex.cmd"), 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\cx\\bin\\codex.js" %*\r\n');
+  const env = { platform: "win32" as const, pathEnv: bin, pathExt: ".EXE;.CMD", nodePath: "NODE" };
+  const oc = resolveCommand("opencode", ["run", "--format", "json"], env)!;
+  assert.equal(oc.file, join(bin, "node_modules", "oc", "bin", "opencode.exe"));
+  assert.deepEqual(oc.args, ["run", "--format", "json"]);
+  const cx = resolveCommand("codex", ["exec", "-"], env)!;
+  assert.equal(cx.file, "NODE");
+  assert.deepEqual(cx.args, [join(bin, "node_modules", "cx", "bin", "codex.js"), "exec", "-"]);
+  assert.equal(resolveCommand("nope", [], env), undefined);
+  assert.deepEqual(resolveCommand("pi", ["-p"], { platform: "linux" }), { file: "pi", args: ["-p"] });
+});
+
+test("opencode/codex send long prompts on stdin instead of the command line", () => {
+  const big = "x".repeat(150_000);
+  const base = { cwd: ".", timeoutMs: 1, tools: "none" as const };
+  const oc = opencodeAdapter.build({ ...base, prompt: big, spec: { harness: "opencode", model: "a/b" } });
+  assert.equal(oc.stdin, big);
+  assert.ok(!oc.args.includes(big) && !oc.args.includes("--"));
+  const cx = codexAdapter.build({ ...base, prompt: big, spec: { harness: "codex", model: "gpt" } });
+  assert.ok(cx.stdin!.endsWith(big) && cx.args.at(-1) === "-");
+});
+
+test("validatePlan: a file created by an earlier step is not 'missing'", async () => {
+  const { validatePlan } = await import("../checks.js");
+  const plan = Plan.parse({
+    summary: "S",
+    steps: [
+      { id: "s1", title: "a", instructions: "i", files: { create: ["src/new.ts"] } },
+      { id: "s2", title: "b", instructions: "i", files: { read: ["src/new.ts"], modify: ["src/new.ts"] } },
+    ],
+  });
+  assert.deepEqual(validatePlan(plan, ".", ["package.json"]), []);
+  assert.deepEqual(plan.steps[1]!.notes, []);
+});
+
+test("opencode agents: read-only has no tools, executor gets an allowlist", () => {
+  const agents = JSON.parse(opencodeConfigContent()).agent;
+  assert.deepEqual(agents["silica-readonly"].tools, { "*": false });
+  const ex = agents["silica-executor"].tools;
+  assert.equal(Object.keys(ex)[0], "*"); // wildcard first, so the allowlist wins
+  assert.ok(ex["*"] === false && ex.read && ex.edit && ex.bash && ex.grep);
+  assert.ok(!("skill" in ex) && !("task" in ex) && !("webfetch" in ex));
 });

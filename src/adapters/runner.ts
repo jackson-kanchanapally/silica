@@ -1,11 +1,14 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { addUsage, emptyUsage, type RunEvent, type RunRequest, type RunResult } from "../types.js";
+import { killTree, resolveCommand } from "./spawn.js";
 
 export interface Command {
   cmd: string;
   args: string[];
   env?: Record<string, string>;
+  /** Sent on stdin, then closed (prompts too long or too awkward for a command line). */
+  stdin?: string;
 }
 
 /** Each harness adapter = how to build the command + how to read its JSONL stream. */
@@ -43,11 +46,7 @@ function installSigint() {
   if (sigintInstalled) return;
   sigintInstalled = true;
   process.on("SIGINT", () => {
-    for (const pid of active) {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {}
-    }
+    for (const pid of active) killTree(pid, "SIGKILL");
     process.stderr.write("\n[silica] interrupted\n");
     process.exit(130);
   });
@@ -58,14 +57,26 @@ export async function runAdapter(
   req: RunRequest,
   onEvent: EventSink = () => {},
 ): Promise<RunResult> {
-  const { cmd, args, env } = adapter.build(req);
+  const { cmd, args, env, stdin } = adapter.build(req);
   const started = Date.now();
-  const child = spawn(cmd, args, {
+  const resolved = resolveCommand(cmd, args);
+  if (!resolved) {
+    return {
+      finalText: "", usage: emptyUsage(), toolCalls: 0, exitCode: 127, durationMs: 0,
+      fatalError: `${cmd} not found on PATH`,
+    };
+  }
+  const child = spawn(resolved.file, resolved.args, {
     cwd: req.cwd,
     env: { ...process.env, ...env },
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: true, // own process group so we can kill the whole tree
+    stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    detached: process.platform !== "win32", // own process group (POSIX) so the whole tree can be killed
+    windowsHide: true,
   });
+  if (stdin !== undefined) {
+    child.stdin!.on("error", () => {}); // the child may exit before reading everything
+    child.stdin!.end(stdin);
+  }
   installSigint();
   if (child.pid) active.add(child.pid);
 
@@ -79,14 +90,8 @@ export async function runAdapter(
   const kill = (reason: NonNullable<RunResult["killedReason"]>) => {
     if (killedReason) return;
     killedReason = reason;
-    try {
-      process.kill(-child.pid!, "SIGTERM");
-    } catch {}
-    setTimeout(() => {
-      try {
-        process.kill(-child.pid!, "SIGKILL");
-      } catch {}
-    }, 5000).unref();
+    if (child.pid) killTree(child.pid, "SIGTERM");
+    setTimeout(() => child.pid && killTree(child.pid, "SIGKILL"), 5000).unref();
   };
   const timer = setTimeout(() => kill("timeout"), req.timeoutMs);
 
@@ -160,6 +165,29 @@ export async function runAdapter(
     error: lastError,
     durationMs: Date.now() - started,
   };
+}
+
+/**
+ * Whether to pass the prompt on stdin instead of as an argument: always on Windows (a command line is
+ * capped at 32,767 chars, and the planner prompt alone can exceed that), elsewhere only for huge prompts.
+ */
+/**
+ * Prefix for every tool-less call. Without it, models running inside an agent harness (opencode tells
+ * them they are a coding agent) still try to read files: with no tool schemas offered, DeepSeek emitted
+ * raw tool-call markup instead of an answer in 3 of 3 polish runs; with this note, 4 of 4 were valid.
+ * Constant, so it never breaks the cached prompt prefix.
+ */
+export const NO_TOOLS_NOTE =
+  "You have no tools in this conversation: you cannot read files or run commands. Everything you need is in this message. Reply with text only.";
+
+export function withNoToolsNote(prompt: string): string {
+  return `${NO_TOOLS_NOTE}
+
+${prompt}`;
+}
+
+export function promptViaStdin(prompt: string): boolean {
+  return process.platform === "win32" || prompt.length > 100_000;
 }
 
 export function summarize(v: unknown, max = 120): string {

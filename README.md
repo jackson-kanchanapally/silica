@@ -10,7 +10,7 @@ your prompt ─▶ polish (cheap) ─▶ plan (strong, high thinking) ─▶ exe
             ─▶ final verify ─▶ review the diff (strong) ─▶ token & cost report
 ```
 
-> **Status: early alpha (v0.1).** pi and opencode adapters are verified against pi 1.1.0 and opencode 1.19.0. The Codex adapter is built from the docs and not yet verified. The savings claims are targets until `silica bench` exists. See [docs/DESIGN.md](docs/DESIGN.md).
+> **Status: early alpha (v0.1).** pi and opencode adapters are verified against pi 1.1.0 and opencode 1.19.0; opencode 1.19.5 is also verified on Windows (end-to-end runs with DeepSeek). The Codex adapter is built from the docs and not yet verified. The savings claims are targets until `silica bench` exists. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Why it doesn't just produce worse code
 
