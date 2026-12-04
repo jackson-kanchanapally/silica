@@ -93,6 +93,8 @@ The ✗ lines are models your plan doesn't include. Skipping them costs nothing.
 | Small model gets stuck | Per-step budgets, then the **escalation ladder**: retry → mid-tier model → planner rewrites the step → planner does it itself |
 | Re-reading and context bloat | A fresh session per step, with the step's files already in the prompt and no MCP servers or skills loaded |
 | Planner reads too much | A relevance-gated context pack: only clearly relevant files in full, outlines for the rest, no lockfiles; compact Markdown instead of pretty-printed JSON in every prompt; cleaned test output and diffs ([details](docs/DESIGN.md#5-token-saving-techniques-summary)) |
+| Big files the step only needs to read | **Focused views**: the code that matches the task stays whole; everything else shrinks to signatures. Applies to large planner context files and to files a step reads (never to files it edits). It works for any language and any script, Telugu included, and needs no extra model. It cut executor prompt tokens by 42% on a test task |
+| Paying full price for the same prompt start | Every planner call and every executor step starts with byte-identical text, so provider prompt caches (about 0.1× the input price) can hit; a test guards it |
 | Unsafe edits | Works on a `silica/…` branch with a commit per step; `silica undo` discards everything |
 
 ## Commands

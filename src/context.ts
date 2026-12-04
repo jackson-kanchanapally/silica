@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { focusText } from "./focus.js";
 
 const IGNORE_DIRS = new Set([
   ".git", "node_modules", "dist", "build", "out", ".next", "target", "vendor", ".venv", "venv",
@@ -159,8 +160,10 @@ function outline(text: string, file = "", maxLines = 25): string[] {
 function tokenize(words: string[]): string[] {
   const stop = new Set(["the", "and", "for", "with", "add", "fix", "make", "use", "new", "into", "from", "that", "this", "should", "when", "file", "files", "code"]);
   const out = new Set<string>();
-  for (const w of words.join(" ").toLowerCase().split(/[^a-z0-9_]+/)) {
-    if (w.length >= 3 && !stop.has(w)) out.add(w);
+  // Any script, not just ASCII: a request in Telugu or Hindi still ranks files by its words.
+  // \p{M} keeps vowel signs and viramas inside their word. Length counts code points.
+  for (const w of words.join(" ").toLowerCase().split(/[^\p{L}\p{M}\p{N}_]+/u)) {
+    if ([...w].length >= 3 && !stop.has(w)) out.add(w);
   }
   return [...out];
 }
@@ -208,6 +211,8 @@ export function compactFileList(files: string[], maxChars: number, perDir = 60):
 export interface ContextPack {
   text: string;
   files: string[]; // files included in full
+  /** Files included as a focused view (the parts that match the task in full, the rest elided). */
+  focused: string[];
   tokens: number;
 }
 
@@ -293,6 +298,13 @@ const CORE_REL = 0.6;
 const FULL_FILE_MIN_REL = 0.3;
 const SMALL_FILE_TOKENS = 1500;
 const OUTLINE_MIN_REL = 0.1;
+/**
+ * A core file above this size is shown as a focused view (matching code in full, signatures for the
+ * rest) when that view is at most FOCUS_MAX_SHARE of the file. A core file too big for the remaining
+ * budget gets a focused view too, instead of only an outline.
+ */
+const LARGE_CORE_TOKENS = 3000;
+const FOCUS_MAX_SHARE = 0.6;
 
 /**
  * Deterministic, budgeted context for the planner. No LLM calls.
@@ -302,7 +314,8 @@ const OUTLINE_MIN_REL = 0.1;
  * with `need_files`. Every planner call (plan, answer, amend) re-sends this pack at strong-model
  * prices, so each irrelevant file here is paid for several times.
  */
-export function buildContextPack(cwd: string, keywords: string[], budgetTokens: number): ContextPack {
+/** `focusKeywords`: what a large file is focused on (see focus.ts); defaults to the ranking keywords. */
+export function buildContextPack(cwd: string, keywords: string[], budgetTokens: number, focusKeywords?: string[]): ContextPack {
   const files = listFiles(cwd);
   const kws = tokenize(keywords);
   const sections: string[] = [];
@@ -330,7 +343,7 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
   const top = scored[0]?.score ?? 0;
   const mapBudget = Math.floor(budgetTokens * 0.25);
   const fileBudget = budgetTokens - used - mapBudget;
-  const full: Array<{ f: string; body: string }> = [];
+  const full: Array<{ f: string; body: string; view?: string }> = [];
   let fileUsed = 0;
   for (const { f, score, text } of scored) {
     if (score <= 0 || score < top * FULL_FILE_MIN_REL || full.length >= 25) break;
@@ -339,7 +352,18 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
     if (!body) continue;
     const t = approxTokens(body) + 10;
     if (score < top * CORE_REL && t > SMALL_FILE_TOKENS) continue; // half-relevant and large: outline only
-    if (fileUsed + t > fileBudget) continue; // too big for what's left: it still gets an outline below
+    if (t > LARGE_CORE_TOKENS || fileUsed + t > fileBudget) {
+      // Large, or too big for what's left: the parts that match the task, with signatures for the rest.
+      const v = focusText(body, f, focusKeywords?.length ? focusKeywords : kws);
+      const ft = approxTokens(v.text) + 20;
+      if (v.keptLines < v.totalLines && ft <= t * FOCUS_MAX_SHARE && fileUsed + ft <= fileBudget) {
+        const view = `focused view: ${v.keptLines} of ${v.totalLines} lines; ask with need_files for the whole file`;
+        full.push({ f, body: v.text, view });
+        fileUsed += ft;
+        continue;
+      }
+      if (fileUsed + t > fileBudget) continue; // too big for what's left: it still gets an outline below
+    }
     full.push({ f, body });
     fileUsed += t;
   }
@@ -363,13 +387,30 @@ export function buildContextPack(cwd: string, keywords: string[], budgetTokens: 
   );
 
   // 5. Full contents of the clearly relevant files.
-  for (const { f, body } of full) push(`### ${f}\n\`\`\`\n${body}\n\`\`\``);
+  for (const { f, body, view } of full) push(`### ${f}${view ? ` (${view})` : ""}\n\`\`\`\n${body}\n\`\`\``);
 
-  return { text: sections.join("\n\n"), files: full.map((x) => x.f), tokens: used };
+  return {
+    text: sections.join("\n\n"),
+    files: full.filter((x) => !x.view).map((x) => x.f),
+    focused: full.filter((x) => x.view).map((x) => x.f),
+    tokens: used,
+  };
+}
+
+/**
+ * Files that may be shown as a focused view (see focus.ts) when larger than `minTokens`: only files the
+ * reader won't edit. Everything else is always shown whole.
+ */
+export interface FocusOptions {
+  keywords: string[];
+  only: ReadonlySet<string>;
+  minTokens: number;
 }
 
 /** Read files a model asked for. Paths are untrusted: containment + sensitivity rules apply. */
-export function readFilesBlock(cwd: string, paths: string[], budgetTokens: number, maxFiles = 20): string {
+export function readFilesBlock(
+  cwd: string, paths: string[], budgetTokens: number, maxFiles = 20, focus?: FocusOptions,
+): string {
   const out: string[] = [];
   let used = 0;
   for (const p of [...new Set(paths)].slice(0, maxFiles)) {
@@ -379,8 +420,21 @@ export function readFilesBlock(cwd: string, paths: string[], budgetTokens: numbe
         ? `### ${p}\n(refused: outside the project or a sensitive file)`
         : `### ${p}\n(not found)`;
     } else {
-      const t = readText(cwd, p);
-      block = t === undefined ? `### ${p}\n(not a text file or too large)` : `### ${p}\n\`\`\`\n${compactText(t)}\n\`\`\``;
+      const raw = readText(cwd, p);
+      const t = raw === undefined ? undefined : compactText(raw);
+      if (t === undefined) block = `### ${p}\n(not a text file or too large)`;
+      else {
+        let head = `### ${p}`;
+        let body = t;
+        if (focus?.only.has(p) && approxTokens(t) > focus.minTokens) {
+          const v = focusText(t, p, focus.keywords);
+          if (v.keptLines < v.totalLines) {
+            head += ` (focused view: ${v.keptLines} of ${v.totalLines} lines; read the file if you need the rest)`;
+            body = v.text;
+          }
+        }
+        block = `${head}\n\`\`\`\n${body}\n\`\`\``;
+      }
     }
     if (used + approxTokens(block) > budgetTokens) {
       out.push(`### ${p}\n(skipped: context budget)`);

@@ -3,6 +3,7 @@ import { adapters, runAdapter } from "./adapters/index.js";
 import type { EventSink } from "./adapters/runner.js";
 import { capThinking, formatSpec, reviewerOf, type Config } from "./config.js";
 import { buildContextPack, compactFileList, detectFastVerify, detectVerify, isGitRepo, listFiles, readFilesBlock } from "./context.js";
+import { focusKeywords } from "./focus.js";
 import * as git from "./git.js";
 import { parseWith } from "./json.js";
 import { formatReport, Ledger } from "./ledger.js";
@@ -195,8 +196,9 @@ export class Pipeline {
   /** Stable prefix for every planner call → provider prompt caching can hit across calls. */
   private shared(spec: TaskSpec): string {
     if (!this.sharedCtx) {
-      const pack = buildContextPack(this.cwd, [...spec.keywords, spec.goal], this.cfg.budgets.context_pack_tokens);
-      log.dim(`context pack: ~${pack.tokens} tokens, ${pack.files.length} files in full`);
+      const focusOn = focusKeywords(spec.keywords, [spec.goal, ...spec.requirements, spec.original_request]);
+      const pack = buildContextPack(this.cwd, [...spec.keywords, spec.goal], this.cfg.budgets.context_pack_tokens, focusOn);
+      log.dim(`context pack: ~${pack.tokens} tokens, ${pack.files.length} files in full${pack.focused.length ? `, ${pack.focused.length} focused` : ""}`);
       this.sharedCtx = render("shared-context", {
         context: pack.text,
         request: originalRequest(spec),
@@ -471,15 +473,24 @@ export class Pipeline {
    * step is a fresh executor session; without this it spends turns (each re-sending the whole
    * conversation) re-discovering and re-reading files the plan already names. Re-read on every
    * attempt so retries see the previous attempt's edits.
+   *
+   * Files the step only reads are shown as a focused view when large (the parts that match the step,
+   * signatures for the rest); files it modifies are always whole, since an edit needs the exact text.
    */
-  private inlineFiles(step: Step): string {
+  private inlineFiles(step: Step, spec: TaskSpec): string {
     const budget = this.cfg.policy.inline_files_tokens;
     const paths = [...new Set([...step.files.modify, ...step.files.read])];
     if (budget <= 0 || !paths.length) return "";
+    const modified = new Set([...step.files.modify, ...step.files.create]);
+    const focus = {
+      keywords: focusKeywords(spec.keywords, [step.title, step.instructions, ...step.acceptance], [step.guidance]),
+      only: new Set(step.files.read.filter((f) => !modified.has(f))),
+      minTokens: READ_FOCUS_MIN_TOKENS,
+    };
     return (
       "# CURRENT CONTENTS OF THE STEP'S FILES\n" +
       "Already up to date: don't spend tool calls re-reading them unless your edit tool requires it.\n\n" +
-      readFilesBlock(this.cwd, paths, budget)
+      readFilesBlock(this.cwd, paths, budget, 20, focus)
     );
   }
 
@@ -533,7 +544,7 @@ export class Pipeline {
             done: done.length ? done.map((d) => "- " + d).join("\n") : "(none)",
             step: renderStep(current, "##", true),
             requirements: specRequirements(spec),
-            files: this.inlineFiles(current),
+            files: this.inlineFiles(current, spec),
             retry,
           }),
           tools: "edit",
@@ -687,6 +698,9 @@ export function specRequirements(spec: TaskSpec): string {
 
 /** Each answered question costs a planner call's output tokens and lands in an executor prompt. */
 const MAX_CHECK_QUESTIONS = 5;
+
+/** Read-only step files above this size are shown to the executor as a focused view. */
+const READ_FOCUS_MIN_TOKENS = 1500;
 export function parseStatus(text: string): { kind: "done" | "blocked" | "unknown"; text: string } {
   const lines = text.trim().split("\n").reverse();
   for (const l of lines) {
