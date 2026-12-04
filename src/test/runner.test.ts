@@ -241,15 +241,28 @@ describe("adapters send large prompts via stdin", () => {
   }
 });
 
+// Verify commands run in the platform's shell: sh on POSIX, cmd.exe on Windows. Each test uses
+// commands that shell understands and checks the same behaviour on both.
+const WIN = process.platform === "win32";
+/** Starts a 30 s grandchild process, writes its pid to grand.pid, then waits. */
+const GRANDCHILD = WIN
+  ? `"${process.execPath}" -e "const c=require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'ignore'});` +
+    `require('fs').writeFileSync('grand.pid',String(c.pid));setTimeout(()=>{},30000)"`
+  : "sleep 30 & echo $! > grand.pid; wait";
+// Node takes longer to start the grandchild than sh does, so Windows gets more time before the timeout.
+const GRANDCHILD_TIMEOUT_MS = WIN ? 4000 : 800;
+const PASS = WIN ? "exit 0" : "true";
+const FAIL_3 = WIN ? "echo boom 1>&2 & exit 3" : "echo boom >&2; exit 3";
+
 describe("verify", () => {
   test("timeout kills the command's whole process group", async () => {
     const cwd = tempDir();
     const t0 = Date.now();
-    const r = await runVerify(["sleep 30 & echo $! > grand.pid; wait"], cwd, 800);
+    const r = await runVerify([GRANDCHILD], cwd, GRANDCHILD_TIMEOUT_MS);
     assert.equal(r.ok, false);
     assert.equal(r.failures[0]!.code, 124);
     assert.match(r.failures[0]!.output, /timed out/);
-    assert.ok(Date.now() - t0 < 8000, "verify did not return promptly");
+    assert.ok(Date.now() - t0 < GRANDCHILD_TIMEOUT_MS + 7200, "verify did not return promptly");
     const pid = Number(readFileSync(join(cwd, "grand.pid"), "utf8"));
     assert.ok(await waitFor(() => !alive(pid)), "background `sleep 30` survived the verify timeout");
   });
@@ -262,8 +275,8 @@ describe("verify", () => {
   });
 
   test("passing and failing commands", async () => {
-    const r = await runVerify(["true", "echo boom >&2; exit 3"], tempDir());
-    assert.deepEqual(r.ran, ["true", "echo boom >&2; exit 3"]);
+    const r = await runVerify([PASS, FAIL_3], tempDir());
+    assert.deepEqual(r.ran, [PASS, FAIL_3]);
     assert.equal(r.failures.length, 1);
     assert.equal(r.failures[0]!.code, 3);
     assert.match(r.failures[0]!.output, /boom/);
@@ -271,6 +284,12 @@ describe("verify", () => {
 });
 
 describe("context containment", () => {
+  /**
+   * A project with a secret next to it and two links that escape to it:
+   * - `linkdir/`: a directory link (a junction on Windows, which needs no special rights), always created;
+   * - `link.txt`: a file symlink. Windows only allows those with Developer Mode or admin rights, so
+   *   there it may be missing (`fileLink: false`); everywhere else it is always created and tested.
+   */
   const setup = () => {
     const outer = tempDir();
     const cwd = join(outer, "project");
@@ -278,17 +297,25 @@ describe("context containment", () => {
     writeFileSync(join(cwd, "src", "ok.ts"), "export const ok = 1;");
     writeFileSync(join(cwd, ".env"), "API_KEY=sk-secret");
     writeFileSync(join(outer, "outside.txt"), "TOP SECRET OUTSIDE");
-    symlinkSync(join(outer, "outside.txt"), join(cwd, "link.txt"));
-    return { outer, cwd };
+    symlinkSync(outer, join(cwd, "linkdir"), "junction"); // "junction" is ignored off Windows: a plain dir symlink
+    let fileLink = true;
+    try {
+      symlinkSync(join(outer, "outside.txt"), join(cwd, "link.txt"));
+    } catch (e: any) {
+      if (!(WIN && e.code === "EPERM")) throw e;
+      fileLink = false;
+    }
+    return { outer, cwd, fileLink };
   };
 
   test("resolveInside rejects traversal, absolute paths, escaping symlinks and secrets", () => {
-    const { outer, cwd } = setup();
+    const { outer, cwd, fileLink } = setup();
     assert.ok(resolveInside(cwd, "src/ok.ts"));
     assert.ok(resolveInside(cwd, "./src/../src/ok.ts"));
     assert.equal(resolveInside(cwd, "../outside.txt"), undefined);
     assert.equal(resolveInside(cwd, join(outer, "outside.txt")), undefined);
-    assert.equal(resolveInside(cwd, "link.txt"), undefined);
+    assert.equal(resolveInside(cwd, "linkdir/outside.txt"), undefined);
+    if (fileLink) assert.equal(resolveInside(cwd, "link.txt"), undefined);
     assert.equal(resolveInside(cwd, ".env"), undefined);
     assert.equal(resolveInside(cwd, "/etc/passwd"), undefined);
   });
@@ -312,11 +339,12 @@ describe("context containment", () => {
 
   test("readFilesBlock never leaks refused files into a prompt", () => {
     const { outer, cwd } = setup();
-    const block = readFilesBlock(cwd, ["src/ok.ts", "../outside.txt", "link.txt", ".env", join(outer, "outside.txt"), "nope.ts"], 10_000);
+    const block = readFilesBlock(cwd, ["src/ok.ts", "../outside.txt", "link.txt", "linkdir/outside.txt", ".env", join(outer, "outside.txt"), "nope.ts"], 10_000);
     assert.match(block, /export const ok = 1/);
     assert.doesNotMatch(block, /TOP SECRET|sk-secret/);
     assert.match(block, /### \.\.\/outside\.txt\n\(refused/);
     assert.match(block, /### \.env\n\(refused/);
+    assert.match(block, /### linkdir\/outside\.txt\n\(refused/);
     assert.match(block, /### nope\.ts\n\(not found\)/);
   });
 });
