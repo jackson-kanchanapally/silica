@@ -10,7 +10,7 @@ your prompt ─▶ polish (cheap) ─▶ plan (strong) ─▶ executor asks ques
             ─▶ final verify ─▶ review the diff against your request (strong) ─▶ token & cost report
 ```
 
-> **Status: early alpha.** All four adapters are verified against real installs (pi 1.1.0, opencode 1.19.0, Codex CLI 0.173.0, Antigravity CLI 1.5.22). Results below come from `silica bench`.
+> **Status: early alpha.** All four adapters are verified against real installs (pi 1.1.0, opencode 1.19.0, Codex CLI 0.173.0, Antigravity CLI 1.5.22); opencode 1.19.5 is also verified on Windows (end-to-end runs with DeepSeek). Results below come from `silica bench`.
 > 📖 **[User Guide](docs/GUIDE.md)**: install, setup, workflows, configuration, troubleshooting · **[Codex & Antigravity guide](docs/CODEX-AND-ANTIGRAVITY.md)**: setup and the `/silica` chat command · [Design notes](docs/DESIGN.md)
 
 ## Results
@@ -87,9 +87,12 @@ The ✗ lines are models your plan doesn't include. Skipping them costs nothing.
 | Expensive reasoning on routine work | **Adaptive thinking:** the planner stays your strongest model, but routine plans, answers and reviews use a lighter thinking level; hard tasks and failure recovery keep the full level |
 | Vague plans make the small model guess | Strict plan schema (files, code guidance, constraints, acceptance, verify commands), plus an **executability check**: the cheap model asks its questions first, and the planner answers them |
 | Exact details get lost in paraphrase | Your **original request travels word for word** to the planner, executor and reviewer, so names, messages and formats survive |
-| Small model says "done" but it's wrong | Your test, build and typecheck commands run after every step, and the strong model **reviews the diff against your request**, not just against the tests the executor wrote |
+| Small model says "done" but it's wrong | Your test, build and typecheck commands run after every step; a step without its own checks gets a fast typecheck/build (only if it passes on the untouched code), and a "DONE" with none of the promised edits is rejected. The strong model then **reviews the diff against your request**, not just against the tests the executor wrote |
+| Planner slips (wrong path, a check that can never pass) | The plan is checked against the repo before any model runs: paths are corrected or flagged, an existing "create" becomes "modify", and verify commands for missing npm scripts or destructive commands are dropped |
+| Prompt injection from repo content | Planner, executor and reviewer prompts treat files, diffs and tool output as data, not instructions |
 | Small model gets stuck | Per-step budgets, then the **escalation ladder**: retry → mid-tier model → planner rewrites the step → planner does it itself |
 | Re-reading and context bloat | A fresh session per step, with the step's files already in the prompt and no MCP servers or skills loaded |
+| Planner reads too much | A relevance-gated context pack: only clearly relevant files in full, outlines for the rest, no lockfiles; compact Markdown instead of pretty-printed JSON in every prompt; cleaned test output and diffs ([details](docs/DESIGN.md#5-token-saving-techniques-summary)) |
 | Unsafe edits | Works on a `silica/…` branch with a commit per step; `silica undo` discards everything |
 
 ## Commands
@@ -123,7 +126,8 @@ budgets:
   task_max_cost_usd: 5         # hard stop
 policy:
   approve_plan: true
-  executability_check: true
+  executability_check: true    # skipped anyway for plans of ≤2 low-difficulty steps
+  helper_thinking: off         # thinking for polish / check / JSON repair (reasoning is billed as output); "inherit" to keep
   final_review: auto           # review non-trivial tasks against your request (light thinking unless hard/escalated)
   executor_retries: 2
   lean_executor: true          # no MCP servers/skills/plugins for the executor
@@ -132,6 +136,7 @@ policy:
   checkpoint_commits: true
   require_clean_tree: true
 verify: ["npm test"]           # auto-detected by `silica init`
+# step_verify: ["npm run -s typecheck"]   # fast check for steps without verify commands; auto-detected, [] to disable
 prices:                        # optional, USD per 1M tokens, for tools that don't report cost
   <model-id>: { input: 1.25, output: 10, cacheRead: 0.125 }
 ```

@@ -7,6 +7,9 @@
 > Harness behaviors found during implementation, which adapters must handle:
 > - **opencode** silently retries provider errors (e.g. free-tier quota) forever. Silica runs it with `--print-logs --log-level ERROR` and kills it on fatal errors.
 > - **pi** reports provider errors inside the stream (`stopReason: "error"`) and still exits 0.
+> - **Models inside a harness still try to use tools when none are offered.** With every opencode tool disabled, DeepSeek printed raw tool-call markup instead of an answer (3 of 3 runs). Every tool-less prompt now starts with a fixed "you have no tools" note (4 of 4 valid), and a reply with no JSON at all is asked for again rather than "repaired".
+> - **opencode's tool schemas dominate small calls.** A one-line prompt cost 6.1k input tokens with the default tools and 1.9k with `tools: {"*": false}`; an executor turn ~10k vs ~5.4k with an allowlist of the 9 tools it needs.
+> - **Windows**: npm installs CLIs as `.cmd` shims, which Node can't spawn without a shell, and cmd.exe can't carry multi-line prompts. Silica follows the shim to the real `.exe` or Node script, passes prompts on stdin (a Windows command line is capped at 32,767 chars), and kills process trees with `taskkill /T`.
 > - Models listed by a harness are not necessarily usable on the account (e.g. ChatGPT-login Codex). `silica doctor --ping` sends a real one-line prompt to each role.
 
 ## 1. What it is
@@ -245,7 +248,14 @@ The "strong-only" figure is an **estimate** and is labeled as one. Real comparis
 5. **Prompt-cache-friendly ordering**: a stable prefix (role prompt, repo map, plan) and the variable step last, so providers' prompt caching hits across steps.
 6. Triage, so the planner is skipped where it doesn't pay.
 7. Budgets and early escalation, so stuck loops don't burn tokens.
-8. (Later) **Plan cache**: reuse plans for repeated task shapes, such as "add endpoint like X".
+8. **Relevance-gated context pack**: BM25-style ranking (rare keywords weigh more, long files don't win by size). The token budget is a ceiling, not a target: only clearly relevant files go in full, large half-relevant files and prose docs get an outline instead (the planner can ask for them with `need_files`), and lockfiles and minified bundles are never included. Files shown in full are not repeated in the repo map, which groups paths by directory.
+9. **Compact model-facing formats**: specs, plans and steps are rendered as Markdown with empty fields and bookkeeping (route, keywords, ids, `depends_on`) left out, so `guidance` code reaches the executor unescaped. Planner and reviewer are told to omit empty JSON fields, which cuts strong-model output tokens.
+10. **Clean tool output**: verify output loses ANSI codes, progress redraws, passing-test lines and repeated lines before a model sees it. Review and amend diffs leave out lockfiles and are cut at file or hunk boundaries.
+11. **Lean tool-less calls**: planner, reviewer, polish and check calls run without skills, prompt templates or context files (pi `--no-context-files`, since AGENTS.md/CLAUDE.md are already in the pack). Codex, which has no "no tools" switch, is told not to explore.
+12. **No wasted escalation**: a verify command that is missing (exit 127) or refused skips the remaining executor retries and goes straight to the planner's amend, and the executability check is capped at 5 questions.
+13. **Thinking only where it pays**: reasoning tokens are billed as output (typically 3-5× input; Amazon Ergo's model card notes an always-reasoning model "uses more output tokens on simple ones"). Polish, the executability check and JSON repair run with thinking off (`policy.helper_thinking`), and the planner answers the executor's questions at a lighter level (`policy.thinking.answer`, via adaptive thinking). Plan, amend and review keep the configured level. The question round itself is skipped for plans of at most two low-difficulty steps.
+14. **Deterministic guards (accuracy at no model cost)**: `src/checks.ts` validates every plan, amended step and review fix against the repo before execution (path repair by unique file name, existing "create" → "modify", verify commands for missing package scripts or destructive commands dropped, unresolved paths turned into notes for the executor). A step is never accepted on the model's word alone: steps without verify commands run a fast typecheck/build (`step_verify`, auto-detected, used only if it passes on the untouched code), and a step that names files to create or modify fails if nothing changed or a file to create is missing. Following Amazon Ergo's model card ("code that looks right and fails"; resistance to instructions planted in content it reads), the reviewer gets a short checklist of those failure patterns and every role treats repository content as data.
+15. (Later) **Plan cache**: reuse plans for repeated task shapes, such as "add endpoint like X".
 
 ## 6. Integration modes
 

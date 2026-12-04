@@ -24,6 +24,8 @@ export const codexAdapter: Adapter = {
     const args = ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--model", model, "-C", req.cwd];
     if (req.spec.thinking) args.push("-c", `model_reasoning_effort="${EFFORT[req.spec.thinking]}"`);
     args.push("--sandbox", req.tools === "none" ? "read-only" : "workspace-write");
+    // codex exec has no "no tools" switch (a read-only sandbox still lets it explore): tool-less prompts
+    // arrive with NO_TOOLS_NOTE already prefixed by the pipeline.
     const prompt = req.systemAppend ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt;
     // `codex exec -` reads the prompt from stdin (verified).
     if (useStdin(prompt)) return { cmd: "codex", args: [...args, "-"], stdin: prompt };

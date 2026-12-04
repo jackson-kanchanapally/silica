@@ -14,7 +14,9 @@ export const piAdapter: Adapter = {
     const args = ["-p", "--mode", "json", "--no-session", "--model", req.spec.model];
     if (req.spec.thinking) args.push("--thinking", req.spec.thinking);
     if (req.systemAppend) args.push("--append-system-prompt", req.systemAppend);
-    if (req.tools === "none") args.push("--no-tools");
+    // Tool-less calls (planner, reviewer, polish, check) get everything they need in the prompt; the planner's
+    // context pack already carries AGENTS.md/CLAUDE.md, so loading them again would be paid for twice.
+    if (req.tools === "none") args.push("--no-tools", "--no-context-files");
     if (req.lean) args.push("--no-mcp", "--no-skills", "--no-prompt-templates");
     // `pi -p` reads the prompt from stdin when no message argument is given.
     if (useStdin(req.prompt)) return { cmd: "pi", args, stdin: req.prompt };

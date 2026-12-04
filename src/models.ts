@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { execTool } from "./adapters/spawn.js";
 import type { HarnessId, ModelSpec, Thinking } from "./types.js";
 
 /**
@@ -320,7 +319,7 @@ export async function firstWorking(
 
 // ───────────────────────────── IO ─────────────────────────────
 
-const exec = promisify(execFile);
+const exec = execTool;
 
 /** Everything the user's installed harnesses can run right now (logged-in providers only). */
 export async function discover(harnesses: HarnessId[]): Promise<CatalogModel[]> {

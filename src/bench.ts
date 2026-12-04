@@ -67,7 +67,7 @@ function sh(cwd: string, cmd: string, args: string[]) {
   // A nested `node --test` that inherits NODE_TEST_CONTEXT reports to its parent runner instead of
   // printing a summary, so the counts would be lost when the benchmark itself runs under a test.
   const { NODE_TEST_CONTEXT: _drop, ...env } = process.env;
-  return spawnSync(cmd, args, { cwd, encoding: "utf8", timeout: 180_000, env });
+  return spawnSync(cmd, args, { cwd, encoding: "utf8", timeout: 180_000, env, windowsHide: true });
 }
 
 /** Fresh git repo with the task's fixture, committed. */

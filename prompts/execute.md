@@ -1,4 +1,4 @@
-# OVERALL GOAL (for context; do only your step)
+# OVERALL GOAL (for context only; do only your step)
 {{goal}}
 
 # TASK REQUIREMENTS (authoritative)
@@ -10,9 +10,7 @@ Implement the parts that belong to your step exactly as written here.
 {{done}}
 
 # YOUR STEP
-```json
 {{step}}
-```
 
 {{files}}
 {{retry}}

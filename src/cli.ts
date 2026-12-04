@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import { parseArgs } from "node:util";
 import YAML from "yaml";
 import { adapters, detect, runAdapter } from "./adapters/index.js";
+import { execTool } from "./adapters/spawn.js";
 import { formatSpec, loadConfig, parseModelSpec, type Config, type Overrides } from "./config.js";
 import { detectVerify } from "./context.js";
 import * as git from "./git.js";
@@ -369,7 +368,8 @@ async function init(cwd: string, planner?: string, executor?: string, mid?: stri
     ...(mid ? { mid } : {}),
     budgets: { context_pack_tokens: 20000, step_max_tool_calls: 40, step_timeout_min: 10, task_max_cost_usd: 5 },
     policy: {
-      approve_plan: true, executability_check: true, final_review: "auto", executor_retries: 2,
+      approve_plan: true, executability_check: true, helper_thinking: "off",
+      final_review: "auto", executor_retries: 2,
       lean_executor: true, git_branch: true, checkpoint_commits: true, require_clean_tree: true,
     },
     verify,
@@ -474,7 +474,8 @@ async function models(harness?: string) {
   );
 }
 
-const execP = promisify(execFile);
+/** execFile for harness CLIs: follows Windows npm shims (pi.cmd, opencode.cmd), no console window. */
+const execP = execTool;
 
 async function doctor(cwd: string, o: Overrides, ping?: boolean) {
   log.phase("Harnesses");

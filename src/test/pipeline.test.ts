@@ -13,7 +13,8 @@ import type { Thinking } from "../types.js";
 
 /** Executor behavior: create the file the step asks for, then report DONE. */
 const doStep = (c: Call) => {
-  const m = /"instructions": "create ([\w]+\.[a-z]+)/.exec(c.req.prompt);
+  // The step is rendered as compact Markdown: its instructions are a line of their own after the heading.
+  const m = /^create ([\w]+\.[a-z]+)/m.exec(c.req.prompt.slice(c.req.prompt.indexOf("# YOUR STEP")));
   if (m) writeFileSync(join(c.req.cwd, m[1]!), "x");
   return "working…\nDONE: created " + (m?.[1] ?? "?");
 };
@@ -38,7 +39,8 @@ describe("pipeline: happy path", () => {
 
     assert.deepEqual(fake.kinds(), ["polish", "plan", "check", "answer", "execute", "execute"]);
     // Roles: cheap model polishes/checks/executes, strong model plans/answers.
-    assert.deepEqual(fake.trace("polish", "plan", "check", "answer"), ["polish@cheap", "plan@strong:high", "check@cheap", "answer@strong:high"]);
+    // Helper calls (polish, check) run the executor with thinking off (policy.helper_thinking).
+    assert.deepEqual(fake.trace("polish", "plan", "check", "answer"), ["polish@cheap:off", "plan@strong:high", "check@cheap:off", "answer@strong:high"]);
     // Ledger: one record per call, cost summed.
     assert.equal(p.ledger.records.length, 6);
     assert.ok(Math.abs(p.ledger.totalCost() - 0.006) < 1e-9);
@@ -198,7 +200,7 @@ describe("pipeline: structured-output failures", () => {
     const fake = new FakeLLM({ plan: () => "Here is the plan: {summary: oops", repair: () => json(good) });
     const plan = await makePipeline(tempDir(), fake).plan(TaskSpec.parse(spec()));
     assert.equal(plan.steps[0]!.id, "s1");
-    assert.deepEqual(fake.trace(), ["plan@strong:high", "repair@cheap"]);
+    assert.deepEqual(fake.trace(), ["plan@strong:high", "repair@cheap:off"]); // repair: helper call, thinking off
   });
 
   test("need_files: one extra round, then the files are part of the planner context", async () => {
@@ -234,7 +236,7 @@ describe("pipeline: structured-output failures", () => {
     const fake = new FakeLLM({ polish: (_c, n) => (n === 0 ? dsml : json(spec())) });
     const s = await makePipeline(tempDir(), fake).polish("x", false);
     assert.equal(s.goal, "Create the files");
-    assert.deepEqual(fake.trace(), ["polish@cheap", "polish@cheap"]); // no repair call
+    assert.deepEqual(fake.trace(), ["polish@cheap:off", "polish@cheap:off"]); // no repair call
     assert.match(fake.calls[1]!.req.prompt, /previous reply tried to call a tool/);
   });
 

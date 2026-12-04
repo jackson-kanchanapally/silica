@@ -84,11 +84,19 @@ describe("antigravity adapter", () => {
     const edit = antigravityAdapter.build(req());
     assert.deepEqual(edit.args.slice(0, 6), ["--output-format", "stream-json", "--model", "gemini-4-hydrogen", "--effort", "high"]);
     assert.ok(!edit.args.includes("--mode"), "edit phases use the account's default mode");
-    assert.equal(edit.args.at(-1), "--print=do it");
     const ro = antigravityAdapter.build(req({ tools: "none", spec: { harness: "antigravity", model: "m", thinking: "minimal" } }));
     assert.ok(ro.args.join(" ").includes("--mode plan"));
     assert.ok(ro.args.join(" ").includes("--effort low"), "minimal → low (agy has no minimal)");
-    assert.equal(antigravityAdapter.build(req({ prompt: "-rf looks like a flag" })).args.at(-1), "--print=-rf looks like a flag");
+    const flagLike = antigravityAdapter.build(req({ prompt: "-rf looks like a flag" }));
+    if (process.platform === "win32") {
+      // Windows sends every prompt on stdin (32,767-char command-line cap), as one stream-json message.
+      assert.deepEqual(edit.args.slice(-2), ["--input-format", "stream-json"]);
+      assert.deepEqual(JSON.parse(edit.stdin!), { event: "user", message: { content: "do it" } });
+      assert.equal(JSON.parse(flagLike.stdin!).message.content, "-rf looks like a flag");
+    } else {
+      assert.equal(edit.args.at(-1), "--print=do it");
+      assert.equal(flagLike.args.at(-1), "--print=-rf looks like a flag");
+    }
   });
 
   test("big prompts go over stdin as one stream-json user message (verified with 150 KB)", () => {
