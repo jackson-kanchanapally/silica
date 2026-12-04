@@ -122,9 +122,10 @@ describe("runAdapter", () => {
     assert.equal(events.filter((e) => e.type === "tool").length, 2);
   });
 
-  test("small prompts go via argv, large prompts via stdin (no E2BIG)", async () => {
+  test("small prompts go via argv (stdin on Windows), large prompts via stdin (no E2BIG)", async () => {
     const small = await runAdapter(scripted, req("echo-input", { prompt: "hello" }));
-    assert.equal(small.finalText, "LEN=5 via argv");
+    // Windows caps a whole command line at 32,767 chars, so every prompt goes on stdin there.
+    assert.equal(small.finalText, `LEN=5 via ${process.platform === "win32" ? "stdin" : "argv"}`);
     const big = "x".repeat(PROMPT_ARG_LIMIT * 3) + "✓"; // ~192 KiB: over Linux's 128 KiB per-arg limit
     const r = await runAdapter(scripted, req("echo-input", { prompt: big }));
     assert.equal(r.finalText, `LEN=${Buffer.byteLength(big)} via stdin`);
@@ -224,8 +225,14 @@ describe("adapters send large prompts via stdin", () => {
   for (const [a, harness] of [[piAdapter, "pi"], [opencodeAdapter, "opencode"], [codexAdapter, "codex"]] as const) {
     test(harness, () => {
       const smallCmd = a.build({ ...base, prompt: "small", spec: { harness, model: "p/m" } });
-      assert.equal(smallCmd.stdin, undefined);
-      assert.ok(smallCmd.args.at(-1)!.endsWith("small"));
+      if (process.platform === "win32") {
+        // Windows: always stdin (32,767-char command-line cap), and the prompt never also lands in argv.
+        assert.ok(smallCmd.stdin!.endsWith("small"));
+        assert.ok(!smallCmd.args.some((x) => x.endsWith("small")), "prompt also in argv");
+      } else {
+        assert.equal(smallCmd.stdin, undefined);
+        assert.ok(smallCmd.args.at(-1)!.endsWith("small"));
+      }
       const cmd = a.build({ ...base, prompt: big, spec: { harness, model: "p/m" } });
       assert.ok(cmd.stdin!.endsWith(big));
       assert.ok(!cmd.args.some((x) => x.length > PROMPT_ARG_LIMIT), "prompt leaked into argv");

@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { HarnessId, ModelSpec, Thinking } from "./types.js";
 
 const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-const HARNESSES = ["pi", "opencode", "codex"] as const;
+export const HARNESSES = ["pi", "opencode", "codex", "antigravity"] as const;
 
 const ModelSpecSchema = z.object({
   harness: z.enum(HARNESSES),
@@ -51,6 +51,11 @@ export const ConfigSchema = z.object({
     .object({
       approve_plan: z.boolean().default(true),
       executability_check: z.boolean().default(true),
+      /**
+       * Thinking level for the executor model's small structured calls (polish, executability check, JSON repair).
+       * Reasoning tokens are billed as output, and these calls rarely gain from them. "inherit" keeps the role's level.
+       */
+      helper_thinking: z.enum([...THINKING, "inherit"]).default("off"),
       final_review: z.enum(["auto", "always", "never"]).default("auto"),
       executor_retries: z.number().default(2),
       lean_executor: z.boolean().default(true),
@@ -71,6 +76,11 @@ export const ConfigSchema = z.object({
     })
     .prefault({}),
   verify: z.array(z.string()).default([]),
+  /**
+   * Fast check (typecheck/build) run after any step whose plan gave no verify commands.
+   * Auto-detected when unset; [] disables it. Dropped for the run if it already fails before any change.
+   */
+  step_verify: z.array(z.string()).optional(),
   /** Optional price table (USD / 1M tokens) for models whose harness doesn't report cost. */
   prices: z.record(z.string(), PriceSchema).default({}),
 });
@@ -175,6 +185,16 @@ export function loadConfig(cwd: string, o: Overrides = {}): Config {
   if (o.noReview) cfg.policy.final_review = "never";
   if (o.noCheck) cfg.policy.executability_check = false;
   return cfg;
+}
+
+/**
+ * The spec with its thinking level capped at `cap` (never raised). A spec with no explicit level gets `cap`,
+ * since the harness default may reason more than the call needs.
+ */
+export function capThinking(spec: ModelSpec, cap: Thinking | "inherit"): ModelSpec {
+  if (cap === "inherit") return spec;
+  const level = spec.thinking && THINKING.indexOf(spec.thinking) < THINKING.indexOf(cap) ? spec.thinking : cap;
+  return { ...spec, thinking: level };
 }
 
 export function reviewerOf(cfg: Config): ModelSpec {

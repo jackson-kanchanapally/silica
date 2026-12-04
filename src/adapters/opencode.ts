@@ -7,21 +7,26 @@ import { commonFatal, summarize, useStdin, type Adapter, type ParseState } from 
  * `text`, `tool_use` and `step_finish` (carries tokens + cost) events.
  * Silica injects its own agents via OPENCODE_CONFIG_CONTENT so nothing is written to the repo.
  */
+/**
+ * Tool schemas are re-sent on every turn, so each agent gets only what it needs. "*": false first,
+ * then an allowlist (later entries win). Measured on opencode 1.19.5 with a one-line prompt: the
+ * read-only agent went from 6.1k to 1.9k input tokens per call, the executor from ~10k to ~5.4k per turn,
+ * with identical behavior. Unknown tool names are ignored, so older versions are unaffected.
+ */
+const EXECUTOR_TOOLS = ["read", "write", "edit", "patch", "multiedit", "bash", "glob", "grep", "list"];
+
 const AGENTS = {
   "silica-readonly": {
     mode: "primary",
     description: "Silica planner/reviewer: answers from the given context, no tools",
     permission: { edit: "deny", bash: "deny", webfetch: "deny" },
-    tools: {
-      write: false, edit: false, patch: false, bash: false, read: false, glob: false,
-      grep: false, list: false, task: false, webfetch: false, todowrite: false, todoread: false,
-    },
+    tools: { "*": false },
   },
   "silica-executor": {
     mode: "primary",
     description: "Silica executor: carries out one plan step",
     permission: { edit: "allow", bash: "allow", webfetch: "deny", doom_loop: "deny", external_directory: "deny" },
-    tools: { task: false, webfetch: false },
+    tools: { "*": false, ...Object.fromEntries(EXECUTOR_TOOLS.map((t) => [t, true])) },
   },
 };
 

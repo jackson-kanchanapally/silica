@@ -56,13 +56,20 @@ All changes land on a separate `silica/…` git branch with one commit per step.
 - **git** (recommended; without it you lose checkpoints, `undo` and the final review)
 - At least one supported agent, **installed and logged in**:
 
-| Agent | Status | Check it works |
-|---|---|---|
-| [pi](https://github.com/badlogic/pi-mono) | supported, tested with 1.1.0 | `pi --list-models` |
-| [opencode](https://opencode.ai) | supported, tested with 1.19.0 | `opencode models` |
-| [Codex CLI](https://developers.openai.com/codex) | experimental (built from the docs, not yet verified) | `codex --version` |
+| Agent | Status | Install / log in | Check it works |
+|---|---|---|---|
+| [pi](https://github.com/badlogic/pi-mono) | supported, tested with 1.1.0 | see pi's docs | `pi --list-models` |
+| [opencode](https://opencode.ai) | supported, tested with 1.19.0 | see opencode's docs | `opencode models` |
+| [Codex CLI](https://developers.openai.com/codex) | supported, tested with 0.173.0 | `npm install -g @openai/codex`, then `codex login` | `codex exec "say hi"` |
+| [Google Antigravity CLI](https://antigravity.google/docs/cli/headless/) (`agy`) | supported, tested with 1.5.22 | install Antigravity, run `agy` once interactively to sign in | `agy models` |
 
 If your agent can't answer a prompt on its own, Silica can't either. Sort out the agent's login first.
+
+**Codex and Antigravity specifics** (full walkthrough: [Using Silica with Codex and Antigravity](CODEX-AND-ANTIGRAVITY.md))
+- Codex specs have no provider prefix: `codex:<model>[:thinking]`. Silica reads the models your account can use from `~/.codex/models_cache.json` (written by Codex itself), including usable models Codex hides from its picker. Codex reports no cost; Silica prices its calls from pi's catalog when pi is installed.
+- Every Codex CLI call carries about 14.5k tokens of built-in instructions, so short planning and review calls cost more through `codex` than through pi with the same OpenAI login. If you have both, `silica models` lists both routes; consider pi for the planner.
+- Antigravity specs: `antigravity:<model>[:thinking]`, e.g. `antigravity:gemini-4-hydrogen:high`. Effort variants listed by `agy models` (`…-low`, `…-high`) are folded into one model, and Silica sets the level with `--effort`.
+- An Antigravity account may offer a single model family. Then planner and executor are the same model at different thinking levels, so savings come only from adaptive thinking. Antigravity reports no prices; add a `prices:` entry if you want costs in reports.
 
 ---
 
@@ -158,7 +165,7 @@ harness:provider/model[:thinking]
 
 | Part | Values |
 |---|---|
-| `harness` | `pi`, `opencode` or `codex` |
+| `harness` | `pi`, `opencode`, `codex` or `antigravity` |
 | `provider/model` | exactly as `silica models` (or your agent) lists it |
 | `thinking` (optional) | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 
@@ -167,7 +174,7 @@ silica init --planner pi:<provider>/<model>:high            # auto-picks only th
 silica run --executor opencode:<provider>/<model> "…"       # one-off override
 ```
 
-Planner and executor can use **different agents**, e.g. plan with Codex on a subscription and execute with opencode on a cheap provider. Codex has no model catalog Silica can read, so Codex specs (`codex:<model>[:thinking]`, no provider prefix) are always given by hand. Colons inside model names are fine (`opencode:ollama/qwen3:8b`).
+Planner and executor can use **different agents**, e.g. plan with Codex on a subscription and execute with opencode on a cheap provider. Codex and Antigravity specs have no provider prefix (`codex:<model>[:thinking]`, `antigravity:<model>[:thinking]`). Colons inside model names are fine (`opencode:ollama/qwen3:8b`).
 
 ### 4.3 Check everything works
 
@@ -395,6 +402,7 @@ Notes:
 | `silica report [run-id]` | Token and cost table for a run |
 | `silica undo [run-id] [--yes]` | Delete the run's branches and go back to where it started |
 | `silica bench [...]` | Compare Silica vs strong-only vs cheap-only on test tasks ([§12](#12-measuring-savings-with-silica-bench)) |
+| `silica skill install\|uninstall [--codex] [--antigravity] [--project]` | Add or remove the `silica` skill: `/silica` in Antigravity, `$silica` in Codex ([details](CODEX-AND-ANTIGRAVITY.md#5b-run-a-task-from-the-chat-silica-and-silica)) |
 
 | Flag | Applies to | Meaning |
 |---|---|---|
@@ -404,6 +412,8 @@ Notes:
 | `--no-check` | run, plan | skip the executability check |
 | `-f, --file PATH` | run, plan | read the task from a file |
 | `-C, --cwd DIR` | all | run as if started in `DIR` |
+| `--brief` | run, plan, exec | compact plan/result output instead of the progress log (what the chat skill uses) |
+| `-f -` | run, plan | read the task from stdin |
 
 ---
 

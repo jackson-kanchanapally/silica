@@ -7,7 +7,8 @@ const cache = new Map<string, string>();
 export function template(name: string): string {
   let t = cache.get(name);
   if (t === undefined) {
-    t = readFileSync(DIR + name + ".md", "utf8");
+    // Normalize line endings (Windows checkouts may have CRLF) and drop the trailing newline.
+    t = readFileSync(DIR + name + ".md", "utf8").replace(/\r\n/g, "\n").replace(/\n+$/, "");
     cache.set(name, t);
   }
   return t;

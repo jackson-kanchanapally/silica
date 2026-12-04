@@ -1,4 +1,4 @@
-export type HarnessId = "pi" | "opencode" | "codex";
+export type HarnessId = "pi" | "opencode" | "codex" | "antigravity";
 export type Thinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ToolMode = "none" | "edit";
 export type Role = "planner" | "executor" | "mid" | "reviewer";

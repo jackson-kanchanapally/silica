@@ -7,6 +7,9 @@
 > Harness behaviors found during implementation, which adapters must handle:
 > - **opencode** silently retries provider errors (e.g. free-tier quota) forever. Silica runs it with `--print-logs --log-level ERROR` and kills it on fatal errors.
 > - **pi** reports provider errors inside the stream (`stopReason: "error"`) and still exits 0.
+> - **Models inside a harness still try to use tools when none are offered.** With every opencode tool disabled, DeepSeek printed raw tool-call markup instead of an answer (3 of 3 runs). Every tool-less prompt now starts with a fixed "you have no tools" note (4 of 4 valid), and a reply with no JSON at all is asked for again rather than "repaired".
+> - **opencode's tool schemas dominate small calls.** A one-line prompt cost 6.1k input tokens with the default tools and 1.9k with `tools: {"*": false}`; an executor turn ~10k vs ~5.4k with an allowlist of the 9 tools it needs.
+> - **Windows**: npm installs CLIs as `.cmd` shims, which Node can't spawn without a shell, and cmd.exe can't carry multi-line prompts. Silica follows the shim to the real `.exe` or Node script, passes prompts on stdin (a Windows command line is capped at 32,767 chars), and kills process trees with `taskkill /T`.
 > - Models listed by a harness are not necessarily usable on the account (e.g. ChatGPT-login Codex). `silica doctor --ping` sends a real one-line prompt to each role.
 
 ## 1. What it is
@@ -97,21 +100,21 @@ type RunEvent =
   | { type: "done"; finalText: string; exitCode: number };
 ```
 
-### 3.2 Adapter mapping (verified against local CLIs: pi 1.1.0, opencode 1.19.0)
+### 3.2 Adapter mapping (verified against local CLIs: pi 1.1.0, opencode 1.19.0, codex-cli 0.173.0, agy 1.5.22)
 
-| Concern | pi | opencode | Codex CLI |
-|---|---|---|---|
-| Headless run | `pi -p "<prompt>"` | `opencode run "<prompt>"` | `codex exec "<prompt>"` |
-| Machine output | `--mode json` (or `--mode rpc` for a long-lived process) | `--format json` | `--json` (JSONL) |
-| Model | `--model provider/id` | `-m provider/model` | `--model <id>` |
-| Thinking | `--thinking off…max` or `--model id:<level>` | `--variant high\|max\|minimal` | `-c model_reasoning_effort=<level>` *(verify)* |
-| Extra instructions | `--append-system-prompt` | custom agent via `--agent silica-executor` | prompt prefix / `AGENTS.md` |
-| Restrict tools | `--tools`, `--exclude-tools`, `--no-mcp`, `--no-skills`, `-nc` | agent permissions in the agent definition | `--sandbox read-only\|workspace-write` |
-| Structured output | parse the final JSON and validate | parse the final JSON and validate | **`--output-schema file.json`**, `-o last.txt` |
-| Ephemeral session | `--no-session` | new session per run | default per `exec` |
-| Long-lived / SDK | `--mode rpc` | `opencode serve` + `@opencode-ai/sdk` | `codex mcp-server` |
-
-Codex isn't installed on the dev machine yet. Its flags come from the [official non-interactive docs](https://developers.openai.com/codex/noninteractive) and must be confirmed in Phase 0.
+| Concern | pi | opencode | Codex CLI | Antigravity (`agy`) |
+|---|---|---|---|---|
+| Headless run | `pi -p "<prompt>"` | `opencode run "<prompt>"` | `codex exec "<prompt>"` | `agy --print="<prompt>"` |
+| Machine output | `--mode json` | `--format json` | `--json` (JSONL) | `--output-format stream-json` |
+| Model | `--model provider/id` | `-m provider/model` | `--model <id>` | `--model <id>` |
+| Thinking | `--thinking off…max` | `--variant <level>` | `-c model_reasoning_effort=low…max` | `--effort low…max` |
+| Extra instructions | `--append-system-prompt` | prompt prefix (agents via `OPENCODE_CONFIG_CONTENT`) | prompt prefix | prompt prefix |
+| Restrict tools | `--no-tools`, `--no-mcp`, `--no-skills` | agent permissions | `--sandbox read-only\|workspace-write` | `--mode plan` (no tools) |
+| Large prompts | stdin | stdin | `codex exec -` | `--input-format stream-json` on stdin |
+| Ephemeral session | `--no-session` | new session per run | `--ephemeral` | stateless by default |
+| Usage reporting | per assistant message | per step | per turn (`input_tokens` includes cached) | per step (sums to the result total) |
+| Errors | in-stream `stopReason:"error"`, exit 0 | silent retries; caught via `--print-logs` | `error` + `turn.failed`, exit 1 | `result.status != SUCCESS` |
+| Model catalog | `--list-models` + `models-store.json` | `models --verbose` | `~/.codex/models_cache.json` | `agy models` |
 
 Adapters pin the harness versions they support. `silica doctor` reports any mismatch, and contract tests per adapter run in CI against the real CLIs.
 
@@ -245,7 +248,16 @@ The "strong-only" figure is an **estimate** and is labeled as one. Real comparis
 5. **Prompt-cache-friendly ordering**: a stable prefix (role prompt, repo map, plan) and the variable step last, so providers' prompt caching hits across steps.
 6. Triage, so the planner is skipped where it doesn't pay.
 7. Budgets and early escalation, so stuck loops don't burn tokens.
-8. (Later) **Plan cache**: reuse plans for repeated task shapes, such as "add endpoint like X".
+8. **Relevance-gated context pack**: BM25-style ranking (rare keywords weigh more, long files don't win by size). The token budget is a ceiling, not a target: only clearly relevant files go in full, large half-relevant files and prose docs get an outline instead (the planner can ask for them with `need_files`), and lockfiles and minified bundles are never included. Files shown in full are not repeated in the repo map, which groups paths by directory.
+9. **Compact model-facing formats**: specs, plans and steps are rendered as Markdown with empty fields and bookkeeping (route, keywords, ids, `depends_on`) left out, so `guidance` code reaches the executor unescaped. Planner and reviewer are told to omit empty JSON fields, which cuts strong-model output tokens.
+10. **Clean tool output**: verify output loses ANSI codes, progress redraws, passing-test lines and repeated lines before a model sees it. Review and amend diffs leave out lockfiles and are cut at file or hunk boundaries.
+11. **Lean tool-less calls**: planner, reviewer, polish and check calls run without skills, prompt templates or context files (pi `--no-context-files`, since AGENTS.md/CLAUDE.md are already in the pack). Codex, which has no "no tools" switch, is told not to explore.
+12. **No wasted escalation**: a verify command that is missing (exit 127) or refused skips the remaining executor retries and goes straight to the planner's amend, and the executability check is capped at 5 questions.
+13. **Thinking only where it pays**: reasoning tokens are billed as output (typically 3-5× input; Amazon Ergo's model card notes an always-reasoning model "uses more output tokens on simple ones"). Polish, the executability check and JSON repair run with thinking off (`policy.helper_thinking`), and the planner answers the executor's questions at a lighter level (`policy.thinking.answer`, via adaptive thinking). Plan, amend and review keep the configured level. The question round itself is skipped for plans of at most two low-difficulty steps.
+14. **Deterministic guards (accuracy at no model cost)**: `src/checks.ts` validates every plan, amended step and review fix against the repo before execution (path repair by unique file name, existing "create" → "modify", verify commands for missing package scripts or destructive commands dropped, unresolved paths turned into notes for the executor). A step is never accepted on the model's word alone: steps without verify commands run a fast typecheck/build (`step_verify`, auto-detected, used only if it passes on the untouched code), and a step that names files to create or modify fails if nothing changed or a file to create is missing. Following Amazon Ergo's model card ("code that looks right and fails"; resistance to instructions planted in content it reads), the reviewer gets a short checklist of those failure patterns and every role treats repository content as data.
+15. **Focused file views (coarse-to-fine compression, no model needed)**: `src/focus.ts` applies the idea behind LongLLMLingua's question-aware coarse-to-fine compression using code structure instead of a scoring LM. A file is cut into top-level blocks (declarations; headed sections in prose). Blocks that mention the task's keywords stay whole, and the rest shrink to their signature plus "… (N lines not shown)". A large matching class or object is split member by member the same way, and a large matching function keeps only the lines around each match. The keywords are chosen like a question-aware compressor would: the spec's curated keywords, identifiers from the request (`backticked`, camelCase, snake_case), and names in the step's guidance code. A keyword found on more than 20% of a file's lines is ignored there, as IDF does in BM25. Where it applies: in the planner's context pack, a core file over 3k tokens, or one too big for the remaining budget, becomes a focused view if that is at most 60% of the file; the planner can still ask for the whole file with `need_files`. For the executor, files a step only *reads* are focused above 1.5k tokens, while files it *modifies* are always whole, because edit tools need the exact text. Views are deterministic, so prompts keep a stable prefix. On a scripted task over this repo whose steps read the 9k-token `src/pipeline.ts`, executor prompt tokens fell 42% (31.2k → 18.0k) and the planner pack fit two more relevant files in the same budget.
+16. **Stable prefixes for provider caching**: Anthropic, OpenAI and vLLM/SGLang only reuse a prefix that is identical token for token. A cache hit costs about 0.1× the input price on Anthropic and OpenAI. Every planner call (plan, answer, amend) starts with the same system role and shared context, and every executor step starts with the same role, goal and requirements. Per-step content comes after that. A test (`focus.test.ts`, "prompt caching") fails if a timestamp, run id or reordering ever breaks this.
+17. (Later) **Plan cache**: reuse plans for repeated task shapes, such as "add endpoint like X".
 
 ## 6. Integration modes
 

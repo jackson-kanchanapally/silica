@@ -9,7 +9,21 @@ function git(cwd: string, args: string[], input?: string): string {
     input,
     stdio: ["pipe", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true, // no console window per git call on Windows
   }).trim();
+}
+
+/**
+ * Pathspecs for `git add` that leave .silica/ out. When the project already ignores .silica,
+ * git skips it anyway, and an exclude naming an ignored path makes `git add` fail (exit 1).
+ */
+function addSpecs(cwd: string): string[] {
+  try {
+    git(cwd, ["check-ignore", "-q", ".silica/"]);
+    return ["."]; // ignored: nothing to exclude
+  } catch {
+    return [".", EXCLUDE];
+  }
 }
 
 export function isClean(cwd: string): boolean {
@@ -40,6 +54,15 @@ export function uniqueBranchName(cwd: string, name: string): string {
   for (let i = 2; ; i++) if (!branchExists(cwd, `${name}-${i}`)) return `${name}-${i}`;
 }
 
+/** Whether the working tree has uncommitted changes (incl. untracked files), outside .silica/. */
+export function hasChanges(cwd: string): boolean | undefined {
+  try {
+    return !isClean(cwd);
+  } catch {
+    return undefined;
+  }
+}
+
 export function headSha(cwd: string): string | undefined {
   try {
     return git(cwd, ["rev-parse", "HEAD"]);
@@ -54,7 +77,7 @@ export function createBranch(cwd: string, name: string): void {
 
 /** Commit everything except .silica/. Returns false if there was nothing to commit or the commit failed. */
 export function checkpoint(cwd: string, message: string): boolean {
-  git(cwd, ["add", "-A", "--", ".", EXCLUDE]);
+  git(cwd, ["add", "-A", "--", ...addSpecs(cwd)]);
   if (git(cwd, ["diff", "--cached", "--name-only"]) === "") return false;
   try {
     git(cwd, ["commit", "-q", "-m", message]);
@@ -69,16 +92,61 @@ export function checkpoint(cwd: string, message: string): boolean {
   }
 }
 
-/** Diff of working tree (incl. untracked files) against a base commit. */
+/**
+ * Generated files whose diffs are huge and never worth a model's tokens (keep in sync with
+ * NOISE_FILE in context.ts). `*` in a git pathspec also matches "/", so these apply at any depth.
+ */
+const NOISE_PATHSPECS = [
+  "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+  "Cargo.lock", "go.sum", "poetry.lock", "uv.lock", "Pipfile.lock", "composer.lock", "Gemfile.lock", "flake.lock",
+  ".min.js", ".min.css", ".map", ".snap",
+].map((p) => `:(exclude)*${p}`);
+
+/**
+ * Diff of working tree (incl. untracked files) against a base commit, for a model to read.
+ * Lockfiles and other generated files are left out and only listed by name.
+ */
 export function diffSince(cwd: string, base: string | undefined, maxChars: number): string {
   try {
-    git(cwd, ["add", "-A", "--intent-to-add", "--", ".", EXCLUDE]);
+    git(cwd, ["add", "-A", "--intent-to-add", "--", ...addSpecs(cwd)]);
   } catch {}
+  const range = base ? [base] : [];
   let d = "";
   try {
-    d = base ? git(cwd, ["diff", base, "--", ".", EXCLUDE]) : git(cwd, ["diff", "--", ".", EXCLUDE]);
+    d = git(cwd, ["diff", ...range, "--", ".", EXCLUDE, ...NOISE_PATHSPECS]);
   } catch {}
-  return d.length > maxChars ? d.slice(0, maxChars) + `\n… (diff truncated, ${d.length - maxChars} more chars)` : d;
+  let omitted: string[] = [];
+  try {
+    const all = git(cwd, ["diff", "--name-only", ...range, "--", ".", EXCLUDE]).split("\n").filter(Boolean);
+    const shown = new Set(git(cwd, ["diff", "--name-only", ...range, "--", ".", EXCLUDE, ...NOISE_PATHSPECS]).split("\n"));
+    omitted = all.filter((f) => !shown.has(f));
+  } catch {}
+  if (d.length > maxChars) d = truncateDiff(d, maxChars);
+  return omitted.length ? `${d}\n(generated files changed, diff omitted: ${omitted.join(", ")})`.trim() : d;
+}
+
+/** Cut a diff at a file/hunk boundary so the model never sees a half-printed hunk. */
+export function truncateDiff(d: string, maxChars: number): string {
+  let cut = d.lastIndexOf("\ndiff --git ", maxChars);
+  if (cut < maxChars / 2) cut = d.lastIndexOf("\n@@ ", maxChars);
+  if (cut < maxChars / 2) cut = d.lastIndexOf("\n", maxChars);
+  if (cut <= 0) cut = maxChars;
+  const rest = d.slice(cut);
+  const files = (rest.match(/^diff --git a\/(\S+)/gm) ?? []).map((l) => l.replace(/^diff --git a\//, ""));
+  return d.slice(0, cut) + `\n… (diff truncated, ${d.length - cut} more chars${files.length ? `; not shown: ${files.join(", ")}` : ""})`;
+}
+
+/** `git diff --stat` of the working tree (incl. new files) against a base commit; "" if unavailable. */
+export function diffStat(cwd: string, base: string | undefined): string {
+  if (!base) return "";
+  try {
+    git(cwd, ["add", "-A", "--intent-to-add", "--", ...addSpecs(cwd)]);
+  } catch {}
+  try {
+    return git(cwd, ["diff", "--stat", base, "--", ".", EXCLUDE]);
+  } catch {
+    return "";
+  }
 }
 
 export function uncommittedDiff(cwd: string, maxChars: number): string {

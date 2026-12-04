@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { terminateGroup, track } from "../proc.js";
+import { DETACHED, terminateGroup, track } from "../proc.js";
 import { addUsage, emptyUsage, type RunEvent, type RunRequest, type RunResult } from "../types.js";
+import { resolveCommand } from "./spawn.js";
 
 export interface Command {
   cmd: string;
@@ -27,9 +28,12 @@ export function promptBytes(s: string): number {
   return Buffer.byteLength(s, "utf8");
 }
 
-/** True when the prompt should be sent via stdin rather than as an argument. */
+/**
+ * True when the prompt should be sent via stdin rather than as an argument: always on Windows (a command
+ * line is capped at 32,767 chars, and the planner prompt alone can exceed that), elsewhere for big prompts.
+ */
 export function useStdin(prompt: string): boolean {
-  return promptBytes(prompt) > PROMPT_ARG_LIMIT;
+  return process.platform === "win32" || promptBytes(prompt) > PROMPT_ARG_LIMIT;
 }
 
 export class PromptTooLargeError extends Error {}
@@ -75,13 +79,22 @@ export async function runAdapter(
   }
   const { cmd, args, env, stdin } = adapter.build(req);
   const started = Date.now();
+  // npm installs CLIs on Windows as .cmd shims, which can't be spawned without a shell: follow the
+  // shim to the real .exe / Node script. Not found on PATH is treated like a failed spawn (127).
+  const resolved = resolveCommand(cmd, args);
+  if (!resolved) {
+    const text = `failed to start ${cmd}: not found on PATH`;
+    onEvent({ type: "stderr", text });
+    return { finalText: "", usage: emptyUsage(), toolCalls: 0, exitCode: 127, error: text, durationMs: Date.now() - started };
+  }
   let child: ChildProcess;
   try {
-    child = spawn(cmd, args, {
+    child = spawn(resolved.file, resolved.args, {
       cwd: req.cwd,
       env: { ...process.env, ...env },
       stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-      detached: true, // own process group so we can kill the whole tree
+      detached: DETACHED, // own process group (POSIX) so we can kill the whole tree
+      windowsHide: true, // no console window per model call on Windows
     });
   } catch (err) {
     // spawn() can throw synchronously (EPERM/EACCES in sandboxes or with an unreadable PATH

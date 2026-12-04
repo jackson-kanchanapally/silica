@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { execTool } from "./adapters/spawn.js";
 import type { HarnessId, ModelSpec, Thinking } from "./types.js";
 
 /**
@@ -76,6 +75,7 @@ export function piCatalog(listStdout: string, storeJson: string | undefined): Ca
 
 /** `opencode models --verbose`: "provider/model" lines, each followed by a pretty-printed JSON object. */
 export function opencodeCatalog(verboseStdout: string): CatalogModel[] {
+  verboseStdout = verboseStdout.replace(/\r\n/g, "\n"); // opencode on Windows ends the model-name lines with \r\n
   const out: CatalogModel[] = [];
   const re = /^([^\s{}"]+\/[^\s{}"]+)\n(\{[\s\S]*?\n\})/gm;
   for (let m; (m = re.exec(verboseStdout)); ) {
@@ -113,16 +113,22 @@ function cmpVersion(a: string, b: string): number {
   return 0;
 }
 const price = (m: CatalogModel) => (m.costOut ?? 0) * 3 + (m.costIn ?? 0); // output-weighted blend
-const isFree = (m: CatalogModel) => !m.costIn && !m.costOut;
+const priceKnown = (m: CatalogModel) => m.costIn !== undefined || m.costOut !== undefined;
+const isFree = (m: CatalogModel) => priceKnown(m) && price(m) === 0;
+/** 0 = priced (comparable), 1 = price unknown (Codex/Antigravity subscriptions), 2 = free. */
+const tier = (m: CatalogModel) => (!priceKnown(m) ? 1 : isFree(m) ? 2 : 0);
 
 export function suitable(m: CatalogModel): boolean {
   return !SPECIAL.test(m.id) && !SPECIAL.test(m.name ?? "") && m.toolcall;
 }
 
-/** Strongest first. Paid models outrank free ones (no price signal); ties → newer, higher version. */
+/**
+ * Strongest first. Priced models are ranked by price; models with no known price (subscription
+ * harnesses with no catalog prices anywhere) come next, free models last. Ties → newer, higher version.
+ */
 export function rankByStrength(models: CatalogModel[]): CatalogModel[] {
   return models.filter(suitable).sort((a, b) =>
-    Number(isFree(a)) - Number(isFree(b)) ||
+    tier(a) - tier(b) ||
     price(b) - price(a) ||
     Number(b.reasoning) - Number(a.reasoning) ||
     (b.releaseDate ?? "").localeCompare(a.releaseDate ?? "") ||
@@ -132,17 +138,88 @@ export function rankByStrength(models: CatalogModel[]): CatalogModel[] {
 
 /**
  * Executor candidates for a given planner: the cheapest other models from the planner's own
- * provider first (same family is usually solid at tool use, one bill), then the cheapest overall.
+ * provider first (same family is usually solid at tool use, one bill), then the cheapest priced
+ * models overall, then unknown-price ones, then free ones as a last resort.
  */
 export function executorCandidates(models: CatalogModel[], planner: CatalogModel): CatalogModel[] {
   const pool = models.filter((m) => suitable(m) && !(m.harness === planner.harness && m.model === planner.model));
   const cheapest = (xs: CatalogModel[]) =>
     [...xs].sort((a, b) => price(a) - price(b) || cmpVersion(b.id, a.id));
-  const same = cheapest(pool.filter((m) => m.provider === planner.provider && price(m) < price(planner)));
-  const rest = cheapest(pool.filter((m) => !same.includes(m) && !isFree(m)));
-  // Last resort: free models (e.g. someone logged in only to a free tier).
-  const free = pool.filter((m) => !same.includes(m) && isFree(m));
-  return [...same, ...rest, ...free];
+  const same = cheapest(pool.filter((m) =>
+    m.provider === planner.provider && tier(m) === 0 && (tier(planner) !== 0 || price(m) < price(planner))));
+  const rest = cheapest(pool.filter((m) => !same.includes(m) && tier(m) === 0));
+  const unknown = pool.filter((m) => !same.includes(m) && tier(m) === 1).sort((a, b) => cmpVersion(b.id, a.id));
+  const free = pool.filter((m) => !same.includes(m) && tier(m) === 2);
+  return [...same, ...rest, ...unknown, ...free];
+}
+
+/**
+ * Codex and Antigravity don't publish prices. When the same model id is priced in another
+ * catalog (e.g. pi's openai-codex entries), borrow that price so the model can be ranked.
+ */
+export function borrowPrices(models: CatalogModel[], references: CatalogModel[] = []): CatalogModel[] {
+  const priced = new Map<string, CatalogModel>();
+  for (const m of [...models, ...references]) if (priceKnown(m) && !priced.has(m.id)) priced.set(m.id, m);
+  return models.map((m) => {
+    if (priceKnown(m)) return m;
+    const p = priced.get(m.id);
+    return p ? { ...m, costIn: p.costIn, costOut: p.costOut } : m;
+  });
+}
+
+// ───────────────────────────── codex ─────────────────────────────
+
+export function codexCachePath(): string {
+  return join(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "models_cache.json");
+}
+
+/**
+ * Codex keeps the models available to the logged-in account in models_cache.json, with the
+ * reasoning levels each accepts. Hidden entries are included: Codex hides some fully usable models
+ * from its picker (verified: gpt-5.6-terra, the strongest working model on a ChatGPT account, is
+ * hidden). Only helper models (e.g. codex-auto-review) are skipped; `silica init` pings the rest.
+ */
+export function codexCatalog(cacheJson: string): CatalogModel[] {
+  let d: any;
+  try {
+    d = JSON.parse(cacheJson);
+  } catch {
+    return [];
+  }
+  return (d.models ?? [])
+    .filter((m: any) => m.slug && !/review/i.test(m.slug))
+    .map((m: any): CatalogModel => {
+      const efforts = (m.supported_reasoning_levels ?? []).map((l: any) => (typeof l === "string" ? l : l?.effort));
+      return {
+        harness: "codex", provider: "openai", id: m.slug, model: m.slug, name: m.display_name,
+        reasoning: efforts.length > 0, toolcall: true,
+        thinkingLevels: LEVELS.filter((l) => efforts.includes(l)),
+      };
+    });
+}
+
+// ───────────────────────────── antigravity ─────────────────────────────
+
+/**
+ * `agy models` prints "id<TAB>name" lines; effort variants ("gemini-x-high", "-low", …) are the same
+ * model at different thinking levels, so they fold into one model driven by `--effort`.
+ */
+export function antigravityCatalog(stdout: string): CatalogModel[] {
+  const byBase = new Map<string, { name?: string; levels: Set<Thinking> }>();
+  for (const line of stdout.split("\n")) {
+    const [id, name] = line.split("\t").map((s) => s?.trim());
+    if (!id || /\s/.test(id) || !/^[a-z0-9][\w.-]*$/i.test(id)) continue; // skips "Fetching available models..."
+    const m = /^(.*)-(minimal|low|medium|high|xhigh|max)$/.exec(id);
+    const base = m ? m[1]! : id;
+    const entry = byBase.get(base) ?? { name: name?.replace(/\s*\((minimal|low|medium|high|xhigh|max)\)\s*$/i, ""), levels: new Set<Thinking>() };
+    if (m) entry.levels.add(m[2] as Thinking);
+    byBase.set(base, entry);
+  }
+  return [...byBase].map(([base, e]) => ({
+    harness: "antigravity" as const, provider: "google", id: base, model: base, name: e.name,
+    reasoning: true, toolcall: true,
+    thinkingLevels: e.levels.size ? LEVELS.filter((l) => e.levels.has(l)) : ["low", "medium", "high", "xhigh", "max"],
+  }));
 }
 
 /**
@@ -175,7 +252,6 @@ export function lighterThinking(accepted: Thinking[] | undefined, configured: Th
 /** Thinking levels a spec's model accepts, from the harness catalog (cached per harness). */
 const catalogCache = new Map<HarnessId, Promise<CatalogModel[]>>();
 export async function acceptedLevels(spec: ModelSpec): Promise<Thinking[] | undefined> {
-  if (spec.harness === "codex") return undefined;
   let p = catalogCache.get(spec.harness);
   if (!p) {
     p = discover([spec.harness]);
@@ -244,7 +320,11 @@ export async function firstWorking(
 
 // ───────────────────────────── IO ─────────────────────────────
 
-const exec = promisify(execFile);
+/** Run a harness CLI; output lines normalised to "\n" (Windows builds print "\r\n", which the parsers don't expect). */
+const exec = async (cmd: string, args: string[], opts: { timeout: number; maxBuffer?: number }) => {
+  const r = await execTool(cmd, args, opts);
+  return { stdout: r.stdout.replace(/\r\n/g, "\n"), stderr: r.stderr.replace(/\r\n/g, "\n") };
+};
 
 /** Everything the user's installed harnesses can run right now (logged-in providers only). */
 export async function discover(harnesses: HarnessId[]): Promise<CatalogModel[]> {
@@ -262,5 +342,67 @@ export async function discover(harnesses: HarnessId[]): Promise<CatalogModel[]> 
       all.push(...opencodeCatalog(stdout));
     } catch {}
   }
-  return all;
+  if (harnesses.includes("codex") && existsSync(codexCachePath())) {
+    try {
+      all.push(...codexCatalog(readFileSync(codexCachePath(), "utf8")));
+    } catch {}
+  }
+  if (harnesses.includes("antigravity")) {
+    try {
+      const { stdout } = await exec("agy", ["models"], { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
+      all.push(...antigravityCatalog(stdout));
+    } catch {}
+  }
+  // pi's catalog file prices every model it knows (not just logged-in ones): a price reference
+  // for harnesses that publish none.
+  let references: CatalogModel[] = [];
+  if (existsSync(piStorePath())) {
+    try {
+      references = piStoreModels(readFileSync(piStorePath(), "utf8"));
+    } catch {}
+  }
+  return borrowPrices(all, references);
+}
+
+/**
+ * List price (USD per 1M tokens) for a model id from pi's catalog file, for harnesses that don't
+ * report cost themselves (Codex). Read once and cached; undefined when nobody prices the model.
+ */
+let refPrices: Map<string, { input: number; output: number; cacheRead?: number }> | undefined;
+export function referencePrice(model: string): { input: number; output: number; cacheRead?: number } | undefined {
+  if (!refPrices) {
+    refPrices = new Map();
+    try {
+      const store = JSON.parse(readFileSync(piStorePath(), "utf8")) as Record<string, { models?: any[] }>;
+      for (const v of Object.values(store)) {
+        for (const m of v.models ?? []) {
+          if (m.cost && typeof m.cost.input === "number" && !refPrices.has(m.id)) {
+            refPrices.set(m.id, { input: m.cost.input, output: m.cost.output ?? 0, cacheRead: m.cost.cacheRead });
+          }
+        }
+      }
+    } catch {}
+  }
+  const id = model.split("/").at(-1)!;
+  return refPrices.get(id);
+}
+
+/** For tests: forget the cached reference prices. */
+export function resetReferencePrices(): void {
+  refPrices = undefined;
+}
+
+/** Every model in pi's catalog file, available or not. Used only as a price reference. */
+export function piStoreModels(storeJson: string): CatalogModel[] {
+  const out: CatalogModel[] = [];
+  const store = JSON.parse(storeJson) as Record<string, { models?: any[] }>;
+  for (const [provider, v] of Object.entries(store)) {
+    for (const m of v.models ?? []) {
+      out.push({
+        harness: "pi", provider, id: m.id, model: `${provider}/${m.id}`, costIn: m.cost?.input, costOut: m.cost?.output,
+        reasoning: Boolean(m.reasoning), toolcall: true, thinkingLevels: [],
+      });
+    }
+  }
+  return out;
 }

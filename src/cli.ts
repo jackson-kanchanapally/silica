@@ -1,22 +1,26 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import { parseArgs } from "node:util";
 import YAML from "yaml";
 import { adapters, detect, runAdapter } from "./adapters/index.js";
+import { execTool } from "./adapters/spawn.js";
 import { formatSpec, loadConfig, parseModelSpec, type Config, type Overrides } from "./config.js";
 import { detectVerify } from "./context.js";
 import * as git from "./git.js";
 import { formatReport, Ledger } from "./ledger.js";
 import * as B from "./bench.js";
+import { formatBriefPlan, formatBriefResult } from "./brief.js";
 import * as M from "./models.js";
+import * as S from "./skill.js";
 import type { BenchConfigName } from "./bench.js";
 import { BudgetExceeded, Pipeline } from "./pipeline.js";
 import { newRunDir, readJson, resolveRun, type RunMeta } from "./runs.js";
 import type { HarnessId, ModelSpec } from "./types.js";
 import { color, confirm, interactive, log } from "./ui.js";
+
+/** `--brief`: compact, agent-friendly output (see src/brief.ts). */
+let briefMode = false;
 
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 
@@ -26,6 +30,8 @@ Usage
   silica init   [--planner SPEC] [--executor SPEC] [--mid SPEC] [--force]
                                      no SPEC → strongest available model plans, a cheap one executes
   silica models [--harness pi|opencode]  list the models you can use, ranked by strength
+  silica skill install|uninstall [--codex] [--antigravity] [--project]
+                                     add /silica (Antigravity) and $silica (Codex) to your agent's chat
   silica doctor [--ping]              check setup (--ping sends a tiny prompt to each model)
   silica run    "<task>"  [options]   polish → plan → execute → verify → review
   silica plan   "<task>"  [options]   stop after the plan (saved under .silica/runs/<id>/)
@@ -45,7 +51,8 @@ Options
   --planner SPEC     override planner     --executor SPEC   override executor
   --mid SPEC         mid-tier escalation  -y, --yes         skip plan approval
   --no-review        skip final review    --no-check        skip executability check
-  -C, --cwd DIR      project directory    -f, --file PATH   read the task from a file
+  -C, --cwd DIR      project directory    -f, --file PATH   read the task from a file (- = stdin)
+  --brief            compact plan/result output for agents (used by the /silica skill)
 `;
 
 async function main() {
@@ -65,6 +72,10 @@ async function main() {
       configs: { type: "string" },
       concurrency: { type: "string" },
       check: { type: "boolean" },
+      brief: { type: "boolean" },
+      codex: { type: "boolean" },
+      antigravity: { type: "boolean" },
+      project: { type: "boolean" },
       harness: { type: "string" },
       cwd: { type: "string", short: "C" },
       file: { type: "string", short: "f" },
@@ -77,6 +88,11 @@ async function main() {
   if (values.help || !cmd) return console.log(HELP);
 
   const cwd = resolve(values.cwd ?? process.cwd());
+  if (values.brief) {
+    // For agents (Codex/Antigravity skills): no progress log, just a compact plan/result.
+    briefMode = true;
+    process.env.SILICA_QUIET = "1";
+  }
   const overrides: Overrides = {
     planner: values.planner, executor: values.executor, mid: values.mid,
     yes: values.yes, noReview: values["no-review"], noCheck: values["no-check"],
@@ -87,13 +103,16 @@ async function main() {
       return init(cwd, values.planner, values.executor, values.mid, values.force);
     case "models":
       return models(values.harness);
+    case "skill":
+      return skill(cwd, rest[0], { codex: values.codex, antigravity: values.antigravity, project: values.project, force: values.force });
     case "doctor":
       return doctor(cwd, overrides, values.ping);
     case "run":
     case "plan": {
-      const task = values.file ? readFileSync(values.file, "utf8") : rest.join(" ");
+      // `-f -` reads the task from stdin (what the Codex/Antigravity skill uses: no shell-quoting issues).
+      const task = values.file ? readFileSync(values.file === "-" ? 0 : values.file, "utf8") : rest.join(" ");
       if (!task.trim()) throw new Error(`Usage: silica ${cmd} "<task description>"`);
-      return runTask(cwd, loadConfig(cwd, overrides), task, cmd === "plan", !values.yes);
+      return runTask(cwd, loadConfig(cwd, overrides), task, cmd === "plan", !values.yes && !briefMode);
     }
     case "exec":
       return execSaved(cwd, overrides, rest[0]);
@@ -133,8 +152,11 @@ async function runTask(cwd: string, cfg: Config, task: string, planOnly: boolean
     const plan = await p.plan(spec);
     p.saveMeta("planned");
     if (planOnly) {
-      await p.approve(plan, true);
-      log.info(`\nSaved. Execute with: ${color.bold(`silica exec ${id}`)}`);
+      if (briefMode) console.log(formatBriefPlan(meta, spec, plan, p.ledger.records, meta.planner));
+      else {
+        await p.approve(plan, true);
+        log.info(`\nSaved. Execute with: ${color.bold(`silica exec ${id}`)}`);
+      }
       return true;
     }
     if (!(await p.approve(plan))) {
@@ -165,10 +187,12 @@ async function execSaved(cwd: string, o: Overrides, runId?: string) {
 /** Common error/budget handling + final report. */
 async function guard(p: Pipeline, fn: () => Promise<boolean>, planOnly = false) {
   let ok = false;
+  let error: string | undefined;
   try {
     ok = await fn();
     if (!planOnly && p.meta.status !== "aborted") p.saveMeta(ok ? "done" : "failed");
   } catch (e) {
+    error = (e as Error).message;
     if (e instanceof BudgetExceeded) {
       p.saveMeta("budget-exceeded", e.message);
       log.err(e.message);
@@ -176,6 +200,19 @@ async function guard(p: Pipeline, fn: () => Promise<boolean>, planOnly = false) 
       p.saveMeta("failed", (e as Error).message);
       log.err((e as Error).message);
     }
+  }
+  if (!ok) process.exitCode = 1; // includes `silica plan` failures, so scripts/CI can tell
+  if (briefMode) {
+    // The plan was already printed on success; everything else gets the compact result.
+    if (planOnly && ok) return;
+    const failures = existsSync(p.runDir) ? readdirSync(p.runDir).filter((f) => f.startsWith("failure-")) : [];
+    console.log(formatBriefResult({
+      meta: p.meta, ok, error, records: p.ledger.records, plannerSpec: p.meta.planner,
+      diffStat: p.meta.branch ? git.diffStat(p.cwd, p.meta.base) : "",
+      verify: p.verifyCommands, failures: failures.map((f) => join(p.runDir, f)),
+      stage: planOnly ? "plan" : "exec",
+    }));
+    return;
   }
   if (p.ledger.records.length) {
     log.phase("Token & cost report");
@@ -188,7 +225,6 @@ async function guard(p: Pipeline, fn: () => Promise<boolean>, planOnly = false) 
         `merge it yourself, or discard with \`silica undo ${p.meta.id}\`.`,
     );
   }
-  if (!ok) process.exitCode = 1; // includes `silica plan` failures, so scripts/CI can tell
 }
 
 async function undo(cwd: string, runId?: string, yes?: boolean) {
@@ -274,7 +310,36 @@ async function bench(
   console.log("\n" + report + `\n\nSaved: ${outDir}`);
 }
 
-const HARNESSES: HarnessId[] = ["pi", "opencode", "codex"];
+async function skill(
+  cwd: string, action: string | undefined, o: { codex?: boolean; antigravity?: boolean; project?: boolean; force?: boolean },
+) {
+  if (action !== "install" && action !== "uninstall") {
+    throw new Error("Usage: silica skill install|uninstall [--codex] [--antigravity] [--project] [--force]");
+  }
+  let targets: S.SkillTarget[] = [
+    ...(o.codex ? ["codex" as const] : []), ...(o.antigravity ? ["antigravity" as const] : []), ...(o.project ? ["project" as const] : []),
+  ];
+  if (!targets.length) {
+    targets = S.defaultTargets({ codex: (await detect("codex")).installed, antigravity: (await detect("antigravity")).installed });
+    if (!targets.length) throw new Error("Neither Codex nor Antigravity is set up here. Pass --codex, --antigravity or --project to install anyway.");
+  }
+  for (const t of targets) {
+    if (action === "install") {
+      const r = S.installSkill(t, cwd, o.force);
+      if (r.action === "skipped: not ours") log.warn(`${t}: ${r.path} exists and wasn't installed by Silica; left alone (use --force to replace)`);
+      else {
+        log.ok(`${t}: ${r.action} ${r.path}`);
+        log.info(color.dim(`  ${S.HOW_TO_INVOKE[t]}`));
+      }
+    } else {
+      const r = S.uninstallSkill(t, cwd);
+      if (r.action === "skipped: not ours") log.warn(`${t}: ${r.path} wasn't installed by Silica; left alone`);
+      else log.ok(`${t}: ${r.action === "removed" ? "removed" : "not installed"} ${r.path}`);
+    }
+  }
+}
+
+const HARNESSES: HarnessId[] = ["pi", "opencode", "codex", "antigravity"];
 
 async function init(cwd: string, planner?: string, executor?: string, mid?: string, force?: boolean) {
   const path = join(cwd, ".silica", "config.yaml");
@@ -303,7 +368,8 @@ async function init(cwd: string, planner?: string, executor?: string, mid?: stri
     ...(mid ? { mid } : {}),
     budgets: { context_pack_tokens: 20000, step_max_tool_calls: 40, step_timeout_min: 10, task_max_cost_usd: 5 },
     policy: {
-      approve_plan: true, executability_check: true, final_review: "auto", executor_retries: 2,
+      approve_plan: true, executability_check: true, helper_thinking: "off",
+      final_review: "auto", executor_retries: 2,
       lean_executor: true, git_branch: true, checkpoint_commits: true, require_clean_tree: true,
     },
     verify,
@@ -381,9 +447,7 @@ async function models(harness?: string) {
   const wanted = harness ? [harness as HarnessId] : HARNESSES;
   const installed: HarnessId[] = [];
   for (const h of wanted) if ((await detect(h)).installed) installed.push(h);
-  if (!installed.includes("pi") && !installed.includes("opencode")) {
-    throw new Error("Model listing needs pi or opencode (Codex doesn't expose a model catalog; pass codex specs by hand).");
-  }
+  if (!installed.length) throw new Error(`None of ${wanted.join(", ")} is installed.`);
   const catalog = await M.discover(installed);
   const ranked = M.rankByStrength(catalog);
   if (!ranked.length) throw new Error("No models found. Log in to a provider in pi/opencode first.");
@@ -410,7 +474,8 @@ async function models(harness?: string) {
   );
 }
 
-const execP = promisify(execFile);
+/** execFile for harness CLIs: follows Windows npm shims (pi.cmd, opencode.cmd), no console window. */
+const execP = execTool;
 
 async function doctor(cwd: string, o: Overrides, ping?: boolean) {
   log.phase("Harnesses");
@@ -439,9 +504,6 @@ async function doctor(cwd: string, o: Overrides, ping?: boolean) {
     if (!problem && ping) problem = await pingModel(cwd, spec);
     if (problem) bad = true;
     log.info(`${problem ? color.red("✗") : color.green("✓")} ${name.padEnd(8)} ${formatSpec(spec)} ${problem ? color.red(problem) : ""}`);
-  }
-  if (cfg.planner.harness === "codex" || cfg.executor.harness === "codex") {
-    log.warn("the codex adapter is experimental (not yet verified against a real install)");
   }
   log.info(`verify: ${(cfg.verify.length ? cfg.verify : detectVerify(cwd)).join(", ") || color.yellow("none")}`);
   if (bad) process.exitCode = 1;
@@ -476,6 +538,13 @@ async function checkModel(spec: ModelSpec): Promise<string | undefined> {
     } else if (spec.harness === "opencode") {
       const { stdout } = await execP("opencode", ["models", provider!], { timeout: 60000 });
       if (!stdout.split("\n").some((l) => l.trim() === spec.model)) return "model not found in `opencode models`";
+    } else {
+      // codex (~/.codex/models_cache.json) and antigravity (`agy models`): check the harness catalog.
+      const catalog = await M.discover([spec.harness]);
+      const where = spec.harness === "codex" ? "Codex's model list" : "`agy models`";
+      if (!catalog.length) return spec.harness === "codex" ? "no Codex model cache yet: run `codex` once, or verify with --ping" : `couldn't read ${where}`;
+      const id = spec.model.replace(/^openai\//, "");
+      if (!catalog.some((m) => m.model === id)) return `model not found in ${where} (see \`silica models\`)`;
     }
   } catch (e) {
     return `check failed: ${String((e as any).stderr || (e as Error).message).trim().slice(0, 120)}`;
@@ -484,6 +553,7 @@ async function checkModel(spec: ModelSpec): Promise<string | undefined> {
 }
 
 main().catch((e) => {
-  log.err((e as Error).message);
+  if (briefMode) console.log(`SILICA RESULT: failed\nerror: ${(e as Error).message}`);
+  else log.err((e as Error).message);
   process.exitCode = 1;
 });
