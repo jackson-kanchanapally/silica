@@ -16,7 +16,8 @@ function silica(cwd: string, args: string[], opts: { home?: string; input?: stri
   const { SILICA_QUIET: _q, NODE_TEST_CONTEXT: _c, CODEX_HOME: _h, ...env } = process.env;
   const r = spawnSync(process.execPath, [CLI, ...args], {
     cwd, encoding: "utf8", input: opts.input ?? "",
-    env: { ...env, NO_COLOR: "1", ...(opts.home ? { HOME: opts.home } : {}) },
+    // Windows resolves homedir() from USERPROFILE, not HOME: set both so the test never touches the real home.
+    env: { ...env, NO_COLOR: "1", ...(opts.home ? { HOME: opts.home, USERPROFILE: opts.home } : {}) },
   });
   return { code: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
 }

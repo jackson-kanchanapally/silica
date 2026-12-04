@@ -1,0 +1,4 @@
+# Keep LF everywhere: prompts and the installed SKILL.md are parsed line by line.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
