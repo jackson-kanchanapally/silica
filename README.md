@@ -168,7 +168,7 @@ Silica injects its opencode agents through `OPENCODE_CONFIG_CONTENT`, so nothing
 
 ```bash
 npm install
-npm test            # build + 125 tests (~15s, no network, no API keys)
+npm test            # clean build + all tests (no network, no API keys)
 node dist/cli.js --help
 ```
 
