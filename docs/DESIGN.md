@@ -97,21 +97,21 @@ type RunEvent =
   | { type: "done"; finalText: string; exitCode: number };
 ```
 
-### 3.2 Adapter mapping (verified against local CLIs: pi 1.1.0, opencode 1.19.0)
+### 3.2 Adapter mapping (verified against local CLIs: pi 1.1.0, opencode 1.19.0, codex-cli 0.173.0, agy 1.5.22)
 
-| Concern | pi | opencode | Codex CLI |
-|---|---|---|---|
-| Headless run | `pi -p "<prompt>"` | `opencode run "<prompt>"` | `codex exec "<prompt>"` |
-| Machine output | `--mode json` (or `--mode rpc` for a long-lived process) | `--format json` | `--json` (JSONL) |
-| Model | `--model provider/id` | `-m provider/model` | `--model <id>` |
-| Thinking | `--thinking off…max` or `--model id:<level>` | `--variant high\|max\|minimal` | `-c model_reasoning_effort=<level>` *(verify)* |
-| Extra instructions | `--append-system-prompt` | custom agent via `--agent silica-executor` | prompt prefix / `AGENTS.md` |
-| Restrict tools | `--tools`, `--exclude-tools`, `--no-mcp`, `--no-skills`, `-nc` | agent permissions in the agent definition | `--sandbox read-only\|workspace-write` |
-| Structured output | parse the final JSON and validate | parse the final JSON and validate | **`--output-schema file.json`**, `-o last.txt` |
-| Ephemeral session | `--no-session` | new session per run | default per `exec` |
-| Long-lived / SDK | `--mode rpc` | `opencode serve` + `@opencode-ai/sdk` | `codex mcp-server` |
-
-Codex isn't installed on the dev machine yet. Its flags come from the [official non-interactive docs](https://developers.openai.com/codex/noninteractive) and must be confirmed in Phase 0.
+| Concern | pi | opencode | Codex CLI | Antigravity (`agy`) |
+|---|---|---|---|---|
+| Headless run | `pi -p "<prompt>"` | `opencode run "<prompt>"` | `codex exec "<prompt>"` | `agy --print="<prompt>"` |
+| Machine output | `--mode json` | `--format json` | `--json` (JSONL) | `--output-format stream-json` |
+| Model | `--model provider/id` | `-m provider/model` | `--model <id>` | `--model <id>` |
+| Thinking | `--thinking off…max` | `--variant <level>` | `-c model_reasoning_effort=low…max` | `--effort low…max` |
+| Extra instructions | `--append-system-prompt` | prompt prefix (agents via `OPENCODE_CONFIG_CONTENT`) | prompt prefix | prompt prefix |
+| Restrict tools | `--no-tools`, `--no-mcp`, `--no-skills` | agent permissions | `--sandbox read-only\|workspace-write` | `--mode plan` (no tools) |
+| Large prompts | stdin | stdin | `codex exec -` | `--input-format stream-json` on stdin |
+| Ephemeral session | `--no-session` | new session per run | `--ephemeral` | stateless by default |
+| Usage reporting | per assistant message | per step | per turn (`input_tokens` includes cached) | per step (sums to the result total) |
+| Errors | in-stream `stopReason:"error"`, exit 0 | silent retries; caught via `--print-logs` | `error` + `turn.failed`, exit 1 | `result.status != SUCCESS` |
+| Model catalog | `--list-models` + `models-store.json` | `models --verbose` | `~/.codex/models_cache.json` | `agy models` |
 
 Adapters pin the harness versions they support. `silica doctor` reports any mismatch, and contract tests per adapter run in CI against the real CLIs.
 

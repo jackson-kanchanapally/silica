@@ -2,14 +2,16 @@ import type { RunEvent, RunRequest, Thinking } from "../types.js";
 import { commonFatal, summarize, useStdin, type Adapter, type ParseState } from "./runner.js";
 
 /**
- * Codex CLI adapter. EXPERIMENTAL: built from the official non-interactive docs
- * (https://developers.openai.com/codex/noninteractive), not yet verified against a local install.
- * `codex exec --json` emits JSONL: item.* events (agent_message, command_execution, file_change)
- * and turn.completed with usage {input_tokens, cached_input_tokens, output_tokens}.
+ * Codex CLI adapter. Verified against codex-cli 0.173.0 (`codex exec --json`, ChatGPT login):
+ *   {"type":"item.started"|"item.completed","item":{"type":"command_execution"|"file_change"|"agent_message",...}}
+ *   {"type":"turn.completed","usage":{"input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens"}}
+ *   {"type":"error","message"} / {"type":"turn.failed","error":{"message"}}   (exit 1)
+ * `input_tokens` includes the cached part; `output_tokens` includes reasoning (OpenAI convention).
  */
 const EFFORT: Record<Thinking, string> = {
-  off: "minimal", minimal: "minimal", low: "low", medium: "medium",
-  high: "high", xhigh: "xhigh", max: "xhigh",
+  // codex accepts low|medium|high|xhigh|max (no "minimal"/"off")
+  off: "low", minimal: "low", low: "low", medium: "medium",
+  high: "high", xhigh: "xhigh", max: "max",
 };
 
 export const codexAdapter: Adapter = {
@@ -18,11 +20,12 @@ export const codexAdapter: Adapter = {
 
   build(req: RunRequest) {
     const model = req.spec.model.replace(/^openai\//, "");
-    const args = ["exec", "--json", "--skip-git-repo-check", "--model", model, "-C", req.cwd];
+    // --ephemeral: don't fill the user's Codex session history with Silica's runs.
+    const args = ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--model", model, "-C", req.cwd];
     if (req.spec.thinking) args.push("-c", `model_reasoning_effort="${EFFORT[req.spec.thinking]}"`);
     args.push("--sandbox", req.tools === "none" ? "read-only" : "workspace-write");
     const prompt = req.systemAppend ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt;
-    // `codex exec -` reads the prompt from stdin (per the docs; unverified like the rest of this adapter).
+    // `codex exec -` reads the prompt from stdin (verified).
     if (useStdin(prompt)) return { cmd: "codex", args: [...args, "-"], stdin: prompt };
     args.push("--", prompt);
     return { cmd: "codex", args };
@@ -47,15 +50,16 @@ export const codexAdapter: Adapter = {
             input: Math.max(0, (u.input_tokens ?? 0) - cached),
             output: u.output_tokens ?? 0,
             cacheRead: cached,
-            cacheWrite: 0,
-            costUsd: 0, // codex does not report cost; priced via config table if provided
+            cacheWrite: u.cache_write_input_tokens ?? 0,
+            costUsd: 0, // codex doesn't report cost; Silica prices it from other catalogs or `prices:`
           },
         },
       ];
     }
     if (e.type === "error" || e.type === "turn.failed") {
-      return [{ type: "error", text: summarize(e.message ?? e.error ?? e, 500) }];
+      return [{ type: "error", text: String(e.message ?? e.error?.message ?? summarize(e, 500)) }];
     }
+    // item.completed {type:"error"} is a warning (e.g. "model metadata not found"), not a failure.
     return [];
   },
 

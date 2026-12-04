@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.js";
 import { formatSpec, sameModel } from "./config.js";
+import { referencePrice } from "./models.js";
 import { addUsage, emptyUsage, type ModelSpec, type Phase, type Role, type Usage } from "./types.js";
 
 export interface LedgerRecord {
@@ -47,8 +48,13 @@ export class Ledger {
     return this.records.reduce((s, r) => s + r.costUsd, 0);
   }
 
+  /**
+   * USD/token rates for a model: the config `prices:` table first, then the list price from pi's
+   * catalog (so Codex calls, which report no cost, still get priced). Only used when the harness
+   * itself reported $0.
+   */
   private priceFor(model: string): Rates | undefined {
-    const p = this.prices[model] ?? this.prices[model.split("/").slice(1).join("/")];
+    const p = this.prices[model] ?? this.prices[model.split("/").slice(1).join("/")] ?? referencePrice(model);
     if (!p) return undefined;
     return { input: p.input / 1e6, output: p.output / 1e6, cacheRead: (p.cacheRead ?? p.input * 0.1) / 1e6 };
   }

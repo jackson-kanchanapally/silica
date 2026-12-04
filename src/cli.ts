@@ -274,7 +274,7 @@ async function bench(
   console.log("\n" + report + `\n\nSaved: ${outDir}`);
 }
 
-const HARNESSES: HarnessId[] = ["pi", "opencode", "codex"];
+const HARNESSES: HarnessId[] = ["pi", "opencode", "codex", "antigravity"];
 
 async function init(cwd: string, planner?: string, executor?: string, mid?: string, force?: boolean) {
   const path = join(cwd, ".silica", "config.yaml");
@@ -381,9 +381,7 @@ async function models(harness?: string) {
   const wanted = harness ? [harness as HarnessId] : HARNESSES;
   const installed: HarnessId[] = [];
   for (const h of wanted) if ((await detect(h)).installed) installed.push(h);
-  if (!installed.includes("pi") && !installed.includes("opencode")) {
-    throw new Error("Model listing needs pi or opencode (Codex doesn't expose a model catalog; pass codex specs by hand).");
-  }
+  if (!installed.length) throw new Error(`None of ${wanted.join(", ")} is installed.`);
   const catalog = await M.discover(installed);
   const ranked = M.rankByStrength(catalog);
   if (!ranked.length) throw new Error("No models found. Log in to a provider in pi/opencode first.");
@@ -440,9 +438,6 @@ async function doctor(cwd: string, o: Overrides, ping?: boolean) {
     if (problem) bad = true;
     log.info(`${problem ? color.red("✗") : color.green("✓")} ${name.padEnd(8)} ${formatSpec(spec)} ${problem ? color.red(problem) : ""}`);
   }
-  if (cfg.planner.harness === "codex" || cfg.executor.harness === "codex") {
-    log.warn("the codex adapter is experimental (not yet verified against a real install)");
-  }
   log.info(`verify: ${(cfg.verify.length ? cfg.verify : detectVerify(cwd)).join(", ") || color.yellow("none")}`);
   if (bad) process.exitCode = 1;
 }
@@ -476,6 +471,13 @@ async function checkModel(spec: ModelSpec): Promise<string | undefined> {
     } else if (spec.harness === "opencode") {
       const { stdout } = await execP("opencode", ["models", provider!], { timeout: 60000 });
       if (!stdout.split("\n").some((l) => l.trim() === spec.model)) return "model not found in `opencode models`";
+    } else {
+      // codex (~/.codex/models_cache.json) and antigravity (`agy models`): check the harness catalog.
+      const catalog = await M.discover([spec.harness]);
+      const where = spec.harness === "codex" ? "Codex's model list" : "`agy models`";
+      if (!catalog.length) return spec.harness === "codex" ? "no Codex model cache yet: run `codex` once, or verify with --ping" : `couldn't read ${where}`;
+      const id = spec.model.replace(/^openai\//, "");
+      if (!catalog.some((m) => m.model === id)) return `model not found in ${where} (see \`silica models\`)`;
     }
   } catch (e) {
     return `check failed: ${String((e as any).stderr || (e as Error).message).trim().slice(0, 120)}`;

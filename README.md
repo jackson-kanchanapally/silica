@@ -1,6 +1,6 @@
 # Silica
 
-**A strong model plans, a cheap model does the work.** Silica is a token optimizer for the coding agents you already use: **[pi](https://github.com/badlogic/pi-mono)**, **[opencode](https://opencode.ai)** and **[Codex CLI](https://developers.openai.com/codex)**.
+**A strong model plans, a cheap model does the work.** Silica is a token optimizer for the coding agents you already use: **[pi](https://github.com/badlogic/pi-mono)**, **[opencode](https://opencode.ai)**, **[Codex CLI](https://developers.openai.com/codex)** and **[Google Antigravity](https://antigravity.google/docs/cli/headless/)** (`agy`).
 
 Most tokens in agentic coding are spent in the execution loop: reading files, running tools, and re-sending a growing transcript every turn. Silica gives that loop to a cheap model and keeps the expensive model for the parts where intelligence matters most:
 
@@ -10,7 +10,7 @@ your prompt ─▶ polish (cheap) ─▶ plan (strong, high thinking) ─▶ exe
             ─▶ final verify ─▶ review the diff (strong) ─▶ token & cost report
 ```
 
-> **Status: early alpha (v0.1).** pi and opencode adapters are verified against pi 1.1.0 and opencode 1.19.0. The Codex adapter is built from the docs and not yet verified. The savings claims are targets until `silica bench` exists. See [docs/DESIGN.md](docs/DESIGN.md).
+> **Status: early alpha.** All four adapters are verified against real installs: pi 1.1.0, opencode 1.19.0, Codex CLI 0.173.0, Antigravity CLI 1.5.22. Savings are measured with `silica bench` (see the [User Guide](docs/GUIDE.md)). Design notes: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Why it doesn't just produce worse code
 
@@ -24,6 +24,7 @@ your prompt ─▶ polish (cheap) ─▶ plan (strong, high thinking) ─▶ exe
 | Unsafe edits | Works on a `silica/…` branch with a checkpoint commit per step; `silica undo` discards everything |
 
 > 📖 **New here? Read the [User Guide](docs/GUIDE.md)**: install, setup, workflows, configuration, troubleshooting.
+> Using **Codex CLI** or **Google Antigravity**? See [Using Silica with Codex and Antigravity](docs/CODEX-AND-ANTIGRAVITY.md).
 
 ## Install
 
@@ -32,7 +33,7 @@ git clone https://github.com/jackson-kanchanapally/silica.git
 cd silica && npm install && npm run build && npm link   # npm package `silica-code` coming soon
 ```
 
-Requires Node ≥ 20 and at least one of `pi`, `opencode` or `codex`, already logged in. Silica never handles API keys; it drives your harnesses, which use your existing credentials and subscriptions.
+Requires Node ≥ 20 and at least one of `pi`, `opencode`, `codex` or `agy` (Antigravity), already logged in. Silica never handles API keys; it drives your harnesses, which use your existing credentials and subscriptions.
 
 ## Quick start
 
@@ -98,7 +99,7 @@ policy:
   checkpoint_commits: true
   require_clean_tree: true
 verify: ["npm test"]           # auto-detected by `silica init`
-prices:                        # optional, USD per 1M tokens, for harnesses that don't report cost (codex)
+prices:                        # optional, USD per 1M tokens, for harnesses that don't report cost (Antigravity; Codex is priced from pi's catalog when available)
   <model-id>: { input: 1.25, output: 10, cacheRead: 0.125 }
 ```
 
@@ -124,14 +125,22 @@ The "if the planner had done the execution itself" line is a rough estimate (sam
 
 ## How the harnesses are driven
 
-| | pi | opencode | Codex |
-|---|---|---|---|
-| Command | `pi -p --mode json --no-session` | `opencode run --format json` | `codex exec --json` |
-| Planner/reviewer tools | `--no-tools` | injected `silica-readonly` agent | `--sandbox read-only` |
-| Executor | `--no-mcp --no-skills` (lean) | injected `silica-executor` agent, `--pure` (lean) | `--sandbox workspace-write` |
-| Thinking | `--thinking` | `--variant` | `-c model_reasoning_effort=` |
+| | pi | opencode | Codex CLI | Antigravity (`agy`) |
+|---|---|---|---|---|
+| Verified with | 1.1.0 | 1.19.0 | 0.173.0 | 1.5.22 |
+| Command | `pi -p --mode json --no-session` | `opencode run --format json` | `codex exec --json --ephemeral` | `agy --print=… --output-format stream-json` |
+| Planner/reviewer tools | `--no-tools` | injected `silica-readonly` agent | `--sandbox read-only` | `--mode plan` |
+| Executor | `--no-mcp --no-skills` (lean) | injected `silica-executor` agent, `--pure` (lean) | `--sandbox workspace-write` | account's default mode |
+| Thinking | `--thinking` | `--variant` | `-c model_reasoning_effort=` | `--effort` |
+| Large prompts (> 64 KiB) | stdin | stdin | `codex exec -` (stdin) | `--input-format stream-json` (stdin) |
+| Model catalog for `silica models` | `pi --list-models` + catalog file | `opencode models --verbose` | `~/.codex/models_cache.json` | `agy models` |
+| Cost reported | yes | yes | no: priced from pi's catalog (or `prices:`) | no: unknown unless set in `prices:` |
 
 Silica injects its opencode agents through `OPENCODE_CONFIG_CONTENT`, so nothing is written to your repo.
+
+**Notes on Codex and Antigravity**
+- **Codex CLI** adds about 14.5k tokens of built-in instructions to *every* call. For Silica's tool-less phases (polish, plan, review), the same OpenAI model costs noticeably more through `codex` than through pi's `openai-codex` provider with the same ChatGPT login. Silica's ledger prices Codex calls from pi's catalog, so `silica report` shows that.
+- **Antigravity** accounts may offer a single model family (e.g. `gemini-4-hydrogen` at low/medium/high/xhigh effort). Then Silica can only split work by *thinking level*, not by model, so savings come from adaptive thinking, not from a cheaper executor model. Antigravity publishes no prices, so costs show as unknown unless you add a `prices:` entry.
 
 ## Development
 
@@ -145,7 +154,7 @@ The test suite drives the whole pipeline with a scripted fake model runner ([src
 
 Prompts live in [`prompts/`](prompts/) as plain Markdown. Improving them is the easiest high-impact contribution. Adapters live in [`src/adapters/`](src/adapters/): each one is a command builder plus a JSONL event parser.
 
-Roadmap: [docs/DESIGN.md §12](docs/DESIGN.md#12-roadmap). Next up: `silica bench` (pass rate and cost vs strong-only and cheap-only), Codex verification, an MCP server (`silica mcp`), and native pi and opencode plugins.
+Roadmap: [docs/DESIGN.md §12](docs/DESIGN.md#12-roadmap). Next up: cheap-model-first routing, harder benchmark tasks, an MCP server (`silica mcp`), and native pi and opencode plugins.
 
 ## License
 
