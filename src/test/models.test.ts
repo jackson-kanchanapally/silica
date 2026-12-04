@@ -105,6 +105,15 @@ describe("model catalogs", () => {
     assert.deepEqual(byId(ms, "claude-strong").thinkingLevels, ["low", "high", "max"]);
     assert.equal(byId(ms, "claude-strong").releaseDate, "2026-05-01");
   });
+
+  test("opencode on Windows: model-name lines end with \\r\\n (real 1.19.5 output shape)", () => {
+    // opencode 1.19.5 on Windows prints "provider/model\r\n" then the JSON block with "\n" inside.
+    const win = OPENCODE.replace(/^([^\s{}"]+\/[^\s{}"]+)\n/gm, "$1\r\n");
+    assert.ok(win.includes("\r\n"));
+    assert.deepEqual(opencodeCatalog(win).map((m) => m.model), opencodeCatalog(OPENCODE).map((m) => m.model));
+    const allCrlf = OPENCODE.replace(/\n/g, "\r\n");
+    assert.deepEqual(opencodeCatalog(allCrlf).map((m) => m.model), ["opencode/big-pickle", "anthropic/claude-strong"]);
+  });
 });
 
 describe("ranking", () => {

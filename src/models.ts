@@ -75,6 +75,7 @@ export function piCatalog(listStdout: string, storeJson: string | undefined): Ca
 
 /** `opencode models --verbose`: "provider/model" lines, each followed by a pretty-printed JSON object. */
 export function opencodeCatalog(verboseStdout: string): CatalogModel[] {
+  verboseStdout = verboseStdout.replace(/\r\n/g, "\n"); // opencode on Windows ends the model-name lines with \r\n
   const out: CatalogModel[] = [];
   const re = /^([^\s{}"]+\/[^\s{}"]+)\n(\{[\s\S]*?\n\})/gm;
   for (let m; (m = re.exec(verboseStdout)); ) {
@@ -319,7 +320,11 @@ export async function firstWorking(
 
 // ───────────────────────────── IO ─────────────────────────────
 
-const exec = execTool;
+/** Run a harness CLI; output lines normalised to "\n" (Windows builds print "\r\n", which the parsers don't expect). */
+const exec = async (cmd: string, args: string[], opts: { timeout: number; maxBuffer?: number }) => {
+  const r = await execTool(cmd, args, opts);
+  return { stdout: r.stdout.replace(/\r\n/g, "\n"), stderr: r.stderr.replace(/\r\n/g, "\n") };
+};
 
 /** Everything the user's installed harnesses can run right now (logged-in providers only). */
 export async function discover(harnesses: HarnessId[]): Promise<CatalogModel[]> {

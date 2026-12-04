@@ -12,7 +12,7 @@ import { Plan, Step, TaskSpec } from "../schemas.js";
 import type { RunEvent } from "../types.js";
 import { cleanOutput, isDangerous, trimOutput } from "../verify.js";
 import { buildContextPack, compactFileList } from "../context.js";
-import { truncateDiff } from "../git.js";
+import { checkpoint, truncateDiff } from "../git.js";
 import { compactJson, fence, renderPlan, renderSpec, renderStep } from "../render.js";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -471,4 +471,22 @@ test("opencode agents: read-only has no tools, executor gets an allowlist", () =
   assert.equal(Object.keys(ex)[0], "*"); // wildcard first, so the allowlist wins
   assert.ok(ex["*"] === false && ex.read && ex.edit && ex.bash && ex.grep);
   assert.ok(!("skill" in ex) && !("task" in ex) && !("webfetch" in ex));
+});
+
+test("checkpoint commits when the project's .gitignore already lists .silica", () => {
+  for (const ignore of [".silica/\n", ""]) {
+    const cwd = mkdtempSync(join(tmpdir(), "silica-ckpt-"));
+    const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { cwd, stdio: "pipe", windowsHide: true }).toString();
+    g("init", "-q");
+    writeFileSync(join(cwd, ".gitignore"), ignore);
+    g("add", "-A");
+    g("commit", "-q", "--allow-empty", "-m", "init");
+    g("config", "user.name", "t");
+    g("config", "user.email", "t@example.invalid");
+    mkdirSync(join(cwd, ".silica"));
+    writeFileSync(join(cwd, ".silica", "run.json"), "{}");
+    writeFileSync(join(cwd, "math.js"), "export const add = (a, b) => a + b;\n");
+    assert.equal(checkpoint(cwd, "step"), true, `ignore=${JSON.stringify(ignore)}`);
+    assert.deepEqual(g("show", "--name-only", "--format=", "HEAD").trim().split("\n"), ["math.js"]);
+  }
 });

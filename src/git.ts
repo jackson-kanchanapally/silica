@@ -13,6 +13,19 @@ function git(cwd: string, args: string[], input?: string): string {
   }).trim();
 }
 
+/**
+ * Pathspecs for `git add` that leave .silica/ out. When the project already ignores .silica,
+ * git skips it anyway, and an exclude naming an ignored path makes `git add` fail (exit 1).
+ */
+function addSpecs(cwd: string): string[] {
+  try {
+    git(cwd, ["check-ignore", "-q", ".silica/"]);
+    return ["."]; // ignored: nothing to exclude
+  } catch {
+    return [".", EXCLUDE];
+  }
+}
+
 export function isClean(cwd: string): boolean {
   return git(cwd, ["status", "--porcelain", "--", ".", EXCLUDE]) === "";
 }
@@ -64,7 +77,7 @@ export function createBranch(cwd: string, name: string): void {
 
 /** Commit everything except .silica/. Returns false if there was nothing to commit or the commit failed. */
 export function checkpoint(cwd: string, message: string): boolean {
-  git(cwd, ["add", "-A", "--", ".", EXCLUDE]);
+  git(cwd, ["add", "-A", "--", ...addSpecs(cwd)]);
   if (git(cwd, ["diff", "--cached", "--name-only"]) === "") return false;
   try {
     git(cwd, ["commit", "-q", "-m", message]);
@@ -95,7 +108,7 @@ const NOISE_PATHSPECS = [
  */
 export function diffSince(cwd: string, base: string | undefined, maxChars: number): string {
   try {
-    git(cwd, ["add", "-A", "--intent-to-add", "--", ".", EXCLUDE]);
+    git(cwd, ["add", "-A", "--intent-to-add", "--", ...addSpecs(cwd)]);
   } catch {}
   const range = base ? [base] : [];
   let d = "";
@@ -127,7 +140,7 @@ export function truncateDiff(d: string, maxChars: number): string {
 export function diffStat(cwd: string, base: string | undefined): string {
   if (!base) return "";
   try {
-    git(cwd, ["add", "-A", "--intent-to-add", "--", ".", EXCLUDE]);
+    git(cwd, ["add", "-A", "--intent-to-add", "--", ...addSpecs(cwd)]);
   } catch {}
   try {
     return git(cwd, ["diff", "--stat", base, "--", ".", EXCLUDE]);
