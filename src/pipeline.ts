@@ -536,6 +536,11 @@ export class Pipeline {
     writeJson(this.runDir, "run.json", this.meta);
   }
 
+  /** The project's test/verify commands (configured or auto-detected). */
+  get verifyCommands(): string[] {
+    return this.defaultVerify;
+  }
+
   report(): string {
     return formatReport(this.ledger.records, this.meta.planner, this.ledger);
   }

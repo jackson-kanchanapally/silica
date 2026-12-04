@@ -9,6 +9,7 @@ For Silica in general (all commands, configuration, safety, benchmarking), see t
 - [3. Check what Silica can see](#3-check-what-silica-can-see)
 - [4. Set up a project](#4-set-up-a-project)
 - [5. Run a task](#5-run-a-task)
+- [5b. Run a task from the chat: `/silica` and `$silica`](#5b-run-a-task-from-the-chat-silica-and-silica)
 - [6. Choosing a setup](#6-choosing-a-setup)
 - [7. Costs and quotas](#7-costs-and-quotas)
 - [8. What Silica does with each tool](#8-what-silica-does-with-each-tool)
@@ -174,6 +175,38 @@ silica run --executor codex:gpt-5.6-luna "…"   # one-off model override
 
 ---
 
+## 5b. Run a task from the chat: `/silica` and `$silica`
+
+You can also start Silica without leaving the Antigravity or Codex chat, including the Codex VS Code extension. Install the `silica` skill once:
+
+```bash
+silica skill install          # installs for every tool set up on this machine
+silica skill install --codex  # or pick: --codex, --antigravity, --project (into this repo, to share)
+silica skill uninstall        # removes only the files Silica installed
+```
+
+Then, in a **new** chat:
+
+| Tool | Type |
+|---|---|
+| Antigravity | `/silica add a search box that filters products by name; add tests` |
+| Codex (CLI or VS Code extension) | `$silica add a search box that filters products by name; add tests` (Codex calls skills with `$`; type `$` to see them) |
+
+What happens:
+
+1. The agent checks Silica is installed and your working tree is clean. If it isn't clean, it asks before committing anything.
+2. It runs `silica plan --brief` with your task and shows you the plan, then asks **"Execute this plan?"** Nothing has changed yet.
+3. After your yes, it runs `silica exec … --yes --brief` and reports: the branch, changed files, test result, cost, and the commands to keep or discard the work.
+4. Say "keep it" or "discard it" and it runs the matching command.
+
+The chat's own (expensive) model never writes the code. It only relays Silica's compact `--brief` output, so it stays cheap.
+
+**Approvals.** Silica needs network access (to call the models) and has to create a git branch, and both tools' sandboxes block those:
+- **Codex** asks you to approve running `silica` outside its sandbox. Approve it, optionally for the session. If you decline, Codex stops and explains; it won't do the task itself.
+- **Antigravity** reruns the command outside its sandbox on its own, or asks, depending on your permission settings.
+
+Tested end to end in Antigravity (plan → "yes" → working code on a branch, tests passing). In Codex the skill loads and follows the same steps up to the approval prompt, which needs the interactive chat.
+
 ## 6. Choosing a setup
 
 | If you have… | Suggested setup | Why |
@@ -240,6 +273,8 @@ Thinking levels Silica asks for are mapped to what each tool accepts. Neither ha
 | `authentication required` (Antigravity) | no cached sign-in | run `agy` interactively once and sign in |
 | `usage limit reached`, `quota`, `402`… | out of quota or credit | wait for the reset (`agy usage`), top up, or switch harness |
 | `warning: --mode auto is not available for this account` | harmless notice from `agy` | nothing: Silica uses your account's default mode |
+| `$silica` / `/silica` isn't recognized | skill not installed, or the chat was open before installing | `silica skill install`, then start a **new** chat |
+| Codex says it can't run Silica: escalated commands aren't allowed | you declined the approval, or your Codex settings forbid running outside the sandbox | approve the prompt, or run `silica` in a terminal instead (§5) |
 | A step stops with `stalled` | the model provider stopped answering (or, rarely, `agy` waited on a permission it couldn't ask for) | Silica stops it after 5 minutes of silence and continues the escalation ladder. Re-run with `silica exec <id>` if needed |
 | Costs show `$0` for Antigravity | Antigravity publishes no prices | add a `prices:` entry (§7) |
 
